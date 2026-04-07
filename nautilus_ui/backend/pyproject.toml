@@ -59,3 +59,11 @@ dev-dependencies = [
     "ruff>=0.3.0",
     "mypy>=1.8.0",
 ]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
