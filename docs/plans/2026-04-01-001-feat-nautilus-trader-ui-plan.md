@@ -9,7 +9,7 @@ date: 2026-04-01
 
 ## Progress Tracking
 
-**Current Phase:** Phase 4 - Backtesting Integration (Module 4.1 ✅ Completed)
+**Current Phase:** MVP COMPLETE - All phases finished! 🎉
 
 **Phase 1 Completed:**
 - [x] Backend project structure created (`nautilus_ui/backend/`)
@@ -280,6 +280,16 @@ WS     /ws/chat?token=<jwt>   # Streaming chat with agent
 - [x] Agent tools added to AGENT_TOOLS list — **COMPLETED ✅**
 - [x] Tests created (pending nautilus_trader dependency resolution) — **COMPLETED ✅**
 
+**Phase 4 Module 4.3 Completed:**
+- [x] `useBacktestSSE` hook — real-time progress tracking via Server-Sent Events — **COMPLETED ✅**
+- [x] `BacktestList` component — status indicators, performance metrics display — **COMPLETED ✅**
+- [x] `BacktestProgress` component — SSE-driven progress bar with live updates — **COMPLETED ✅**
+- [x] `ResultsCharts` component — Plotly.js equity curve and drawdown visualization — **COMPLETED ✅**
+- [x] `BacktestRunner` component — start backtest interface with strategy/instrument selection — **COMPLETED ✅**
+- [x] `Backtest` page — integrated all components with routing — **COMPLETED ✅**
+- [x] API client methods — backtest CRUD operations + SSE endpoint — **COMPLETED ✅**
+- [x] TanStack Query hooks — useBacktests, useBacktest, useStartBacktest, useDeleteBacktest — **COMPLETED ✅**
+
 **Next Steps:**
 1. ~~Implement AST whitelist validator~~ ✅ **COMPLETED**
 2. ~~Implement strategy writer service~~ ✅ **COMPLETED**
@@ -287,9 +297,11 @@ WS     /ws/chat?token=<jwt>   # Streaming chat with agent
 4. ~~Implement WebSocket chat endpoint~~ ✅ **COMPLETED**
 5. ~~Phase 4 Module 4.1: Backtest Engine Backend~~ ✅ **COMPLETED**
 6. ~~Phase 4 Module 4.2: `run_backtest` + `get_backtest_results` agent tools~~ ✅ **COMPLETED**
-7. Phase 4 Module 4.3: Frontend Backtest UI (SSE progress bar + Plotly equity curve)
+7. ~~Phase 4 Module 4.3: Frontend Backtest UI (SSE progress bar + Plotly equity curve)~~ ✅ **COMPLETED**
 
-**Last Updated:** 2026-04-07 (Phase 4 Module 4.2 Completed)
+**All MVP Phases Completed!**
+
+**Last Updated:** 2026-04-07 (Phase 4 Module 4.3 Completed)
 
 ## Overview
 
@@ -498,10 +510,10 @@ AgentState:
 - [x] `run_backtest` + `get_backtest_results` agent tools — **Module 4.2 ✅**
 
 **Results Visualization**
-- [ ] Backtest list view with status indicators
-- [ ] Equity curve chart (Plotly.js or Recharts)
-- [ ] Performance metrics display (total return, Sharpe, max drawdown, win rate, etc.)
-- [ ] Tearsheet generation (leveraging existing `nautilus_trader/analysis/tearsheet.py`)
+- [x] Backtest list view with status indicators — **Module 4.3 ✅**
+- [x] Equity curve chart (Plotly.js) — **Module 4.3 ✅**
+- [x] Performance metrics display (total return, Sharpe, max drawdown, win rate, etc.) — **Module 4.3 ✅**
+- [ ] Tearsheet generation (leveraging existing `nautilus_trader/analysis/tearsheet.py`) — **Deferred to v2**
 
 **Integration Points:**
 - `crates/backtest/src/node.rs` (`BacktestNode`)
