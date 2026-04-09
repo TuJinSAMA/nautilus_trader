@@ -4,38 +4,78 @@
 
 """Agent tool definitions for LangGraph integration."""
 
-from typing import List, Optional
+from __future__ import annotations
 
-from langchain_core.tools import tool
-from pydantic import BaseModel, Field
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from typing import TYPE_CHECKING
+from typing import Annotated
+from typing import List
 
 from app.database import async_session_maker
 from app.models import Instrument
-from app.services.data_transform import (
-    FieldMapping,
-    TransformResult,
-    transform_csv_to_parquet,
-    get_nautilus_field_schema,
-)
+from app.models import SharedDataset
+from app.models import Strategy
+from app.services.data_transform import FieldMapping
+from app.services.data_transform import TransformResult
+from app.services.data_transform import get_nautilus_field_schema
+from app.services.data_transform import transform_csv_to_parquet
+from app.services.strategy_parser import StrategyParseError
+from app.services.strategy_parser import extract_class_names
+from app.services.strategy_validator import validate_strategy
+from app.services.strategy_writer import write_strategy_module
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import tool
+from pydantic import BaseModel
+from pydantic import Field
+from sqlalchemy import or_
+from sqlalchemy import select
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 class InstrumentInput(BaseModel):
     """Input schema for create_instrument tool."""
 
-    symbol: str = Field(..., description="Trading symbol, e.g., 'BTC/USDT'")
-    venue: str = Field(..., description="Exchange or venue name, e.g., 'BINANCE'")
-    asset_class: str = Field(..., description="Asset class: 'CRYPTO', 'FX', 'EQUITY', etc.")
+    symbol: str = Field(
+        ...,
+        description=(
+            "Trading symbol. Must match the instrument_id prefix before the dot. "
+            "For futures with contract codes include the full code, e.g., 'IF2409' not 'IF'. "
+            "For crypto: 'BTC/USDT'. For equity: 'AAPL'."
+        ),
+    )
+    venue: str = Field(..., description="Exchange or venue name, e.g., 'BINANCE', 'CFFEX'")
+    asset_class: str = Field(..., description="Asset class: 'CRYPTO', 'FX', 'EQUITY', 'CFD', etc.")
     price_precision: int = Field(..., ge=0, description="Number of decimal places for price")
     size_precision: int = Field(..., ge=0, description="Number of decimal places for size/quantity")
     tick_size: str = Field(..., description="Minimum price movement as string, e.g., '0.01'")
     lot_size: str = Field(..., description="Minimum order size as string, e.g., '0.001'")
 
 
+def _get_user_id(config: RunnableConfig) -> str:
+    """
+    Extract user_id from RunnableConfig.
+
+    Args:
+        config: The RunnableConfig passed to the tool
+
+    Returns:
+        User ID string
+
+    Raises:
+        ValueError: If user_id is not found in config
+    """
+    user_id = config.get("configurable", {}).get("user_id")
+    if not user_id:
+        raise ValueError(
+            "user_id not found in config. Ensure the agent is invoked with user context."
+        )
+    return user_id
+
+
 @tool
 async def create_instrument(
-    user_id: str,
     symbol: str,
     venue: str,
     asset_class: str,
@@ -43,17 +83,24 @@ async def create_instrument(
     size_precision: int,
     tick_size: str,
     lot_size: str,
+    config: Annotated[RunnableConfig, "Injected config containing user_id"],
 ) -> str:
-    """Create an instrument definition for backtesting.
+    """
+    Create an instrument definition for backtesting.
 
     Required before uploading data. Defines the trading instrument's specifications
     including price/size precision, tick size, and lot size.
 
+    The instrument_id is automatically constructed as "{symbol}.{venue}".
+    IMPORTANT: symbol must exactly match what the strategy uses for instrument_id.
+    For example, if a strategy references "IF2409.CFFEX", use symbol="IF2409" + venue="CFFEX".
+    Do NOT use a generic symbol like "IF" if the strategy uses "IF2409".
+
     Args:
-        user_id: The user ID creating the instrument
-        symbol: Trading symbol (e.g., 'BTC/USDT')
-        venue: Exchange or venue name (e.g., 'BINANCE')
-        asset_class: Asset class ('CRYPTO', 'FX', 'EQUITY')
+        symbol: Trading symbol — must match the part before the dot in instrument_id
+            (e.g., 'IF2409' for futures, 'BTC/USDT' for crypto, 'AAPL' for equity)
+        venue: Exchange or venue name (e.g., 'CFFEX', 'BINANCE', 'NYSE')
+        asset_class: Asset class ('CRYPTO', 'FX', 'EQUITY', 'CFD')
         price_precision: Number of decimal places for price
         size_precision: Number of decimal places for size/quantity
         tick_size: Minimum price movement as string
@@ -64,17 +111,17 @@ async def create_instrument(
 
     Example:
         create_instrument(
-            user_id="user-123",
-            symbol="BTC/USDT",
-            venue="BINANCE",
-            asset_class="CRYPTO",
+            symbol="IF2409",
+            venue="CFFEX",
+            asset_class="CFD",
             price_precision=2,
-            size_precision=6,
-            tick_size="0.01",
-            lot_size="0.000001"
+            size_precision=0,
+            tick_size="0.2",
+            lot_size="1"
         )
     """
     try:
+        user_id = _get_user_id(config)
         # Construct instrument_id (format: SYMBOL.VENUE)
         instrument_id = f"{symbol}.{venue}"
 
@@ -110,35 +157,50 @@ async def create_instrument(
             return f"Successfully created instrument '{instrument_id}' with ID: {instrument.id}"
 
     except Exception as e:
-        return f"Error creating instrument: {str(e)}"
+        return f"Error creating instrument: {e!s}"
 
 
 @tool
-async def get_instrument(user_id: str, instrument_id: str) -> str:
-    """Get an instrument definition by ID.
+async def get_instrument(
+    instrument_id: str,
+    config: Annotated[RunnableConfig, "Injected config containing user_id"],
+) -> str:
+    """
+    Get an instrument definition by ID (public or user's).
 
     Args:
-        user_id: The user ID
         instrument_id: The instrument ID (format: SYMBOL.VENUE, e.g., 'BTC/USDT.BINANCE')
 
     Returns:
         Instrument details or error message
     """
     try:
+        user_id = _get_user_id(config)
         async with async_session_maker() as session:
+            # User's private instrument takes precedence over public
             result = await session.execute(
                 select(Instrument).where(
-                    Instrument.user_id == user_id,
                     Instrument.instrument_id == instrument_id,
+                    Instrument.user_id == user_id,
                 )
             )
             instrument = result.scalar_one_or_none()
 
-            if not instrument:
-                return f"Instrument '{instrument_id}' not found for this user"
+            if instrument is None:
+                result = await session.execute(
+                    select(Instrument).where(
+                        Instrument.instrument_id == instrument_id,
+                        Instrument.is_public.is_(True),
+                    )
+                )
+                instrument = result.scalar_one_or_none()
 
+            if not instrument:
+                return f"Instrument '{instrument_id}' not found"
+
+            is_public_str = " (public)" if instrument.is_public else ""
             return (
-                f"Instrument '{instrument_id}':\n"
+                f"Instrument '{instrument_id}'{is_public_str}:\n"
                 f"  Asset Class: {instrument.asset_class}\n"
                 f"  Price Precision: {instrument.price_precision}\n"
                 f"  Size Precision: {instrument.size_precision}\n"
@@ -148,38 +210,47 @@ async def get_instrument(user_id: str, instrument_id: str) -> str:
             )
 
     except Exception as e:
-        return f"Error retrieving instrument: {str(e)}"
+        return f"Error retrieving instrument: {e!s}"
 
 
 @tool
-async def list_instruments(user_id: str) -> str:
-    """List all instruments for a user.
-
-    Args:
-        user_id: The user ID
+async def list_instruments(
+    config: Annotated[RunnableConfig, "Injected config containing user_id"],
+) -> str:
+    """
+    List all instruments available to the user (includes public instruments).
 
     Returns:
         List of instruments or message if none found
     """
     try:
+        user_id = _get_user_id(config)
         async with async_session_maker() as session:
-            result = await session.execute(select(Instrument).where(Instrument.user_id == user_id))
+            result = await session.execute(
+                select(Instrument).where(
+                    or_(
+                        Instrument.user_id == user_id,
+                        Instrument.is_public.is_(True),
+                    )
+                )
+            )
             instruments = result.scalars().all()
 
             if not instruments:
-                return "No instruments found for this user"
+                return "No instruments found"
 
             instrument_list = []
             for inst in instruments:
+                is_public_str = " (public)" if inst.is_public else ""
                 instrument_list.append(
-                    f"  - {inst.instrument_id} ({inst.asset_class}): "
+                    f"  - {inst.instrument_id}{is_public_str} ({inst.asset_class}): "
                     f"price_prec={inst.price_precision}, size_prec={inst.size_precision}"
                 )
 
             return "Instruments:\n" + "\n".join(instrument_list)
 
     except Exception as e:
-        return f"Error listing instruments: {str(e)}"
+        return f"Error listing instruments: {e!s}"
 
 
 class FieldMappingInput(BaseModel):
@@ -202,7 +273,7 @@ class TransformDataInput(BaseModel):
         ...,
         description="List of field mappings from user columns to Nautilus fields",
     )
-    bar_spec: Optional[str] = Field(
+    bar_spec: str | None = Field(
         default="1-HOUR-LAST-EXTERNAL",
         description="Bar specification (for bar data only)",
     )
@@ -210,20 +281,20 @@ class TransformDataInput(BaseModel):
 
 @tool
 async def transform_data(
-    user_id: str,
     file_path: str,
     instrument_id: str,
     data_type: str,
     field_mappings: List[dict],
-    bar_spec: Optional[str] = "1-HOUR-LAST-EXTERNAL",
+    bar_spec: str | None = "1-HOUR-LAST-EXTERNAL",
+    config: Annotated[RunnableConfig, "Injected config containing user_id"] = None,
 ) -> str:
-    """Transform user-uploaded CSV/Excel data to Nautilus Parquet format.
+    """
+    Transform user-uploaded CSV/Excel data to Nautilus Parquet format.
 
     Uses the appropriate DataWranglerV2 class based on data_type.
     Requires an instrument to be created first.
 
     Args:
-        user_id: The user ID performing the transformation
         file_path: Path to the uploaded CSV/Excel file
         instrument_id: Instrument ID (e.g., 'BTC/USDT.BINANCE')
         data_type: Type of data ('bar', 'quote_tick', or 'trade_tick')
@@ -237,7 +308,6 @@ async def transform_data(
 
     Example:
         transform_data(
-            user_id="user-123",
             file_path="/data/uploads/user_123/upload_456.csv",
             instrument_id="BTC/USDT.BINANCE",
             data_type="bar",
@@ -253,23 +323,44 @@ async def transform_data(
         )
     """
     try:
+        user_id = _get_user_id(config)
         # Validate data_type
         valid_data_types = ["bar", "quote_tick", "trade_tick"]
         if data_type.lower() not in valid_data_types:
             return f"Invalid data_type '{data_type}'. Must be one of: {', '.join(valid_data_types)}"
 
-        # Get instrument details
+        # Get instrument details (user's private takes precedence over public)
         async with async_session_maker() as session:
             result = await session.execute(
                 select(Instrument).where(
-                    Instrument.user_id == user_id,
                     Instrument.instrument_id == instrument_id,
+                    Instrument.user_id == user_id,
                 )
             )
             instrument = result.scalar_one_or_none()
 
+            if instrument is None:
+                result = await session.execute(
+                    select(Instrument).where(
+                        Instrument.instrument_id == instrument_id,
+                        Instrument.is_public.is_(True),
+                    )
+                )
+                instrument = result.scalar_one_or_none()
+
             if not instrument:
-                return f"Instrument '{instrument_id}' not found. Please create the instrument first using create_instrument tool."
+                return (
+                    f"Instrument '{instrument_id}' not found. "
+                    "Please create the instrument first using create_instrument tool."
+                )
+
+            # Check if public instrument - cannot upload data to public instruments
+            if instrument.is_public:
+                return (
+                    f"Instrument '{instrument_id}' is a public instrument. "
+                    "Public instruments are read-only. "
+                    "Please create your own instrument first using create_instrument tool."
+                )
 
         # Convert field_mappings dict to FieldMapping objects
         mappings = [
@@ -302,12 +393,13 @@ async def transform_data(
             return f"Transformation failed: {result.error}"
 
     except Exception as e:
-        return f"Error transforming data: {str(e)}"
+        return f"Error transforming data: {e!s}"
 
 
 @tool
 def get_field_schema() -> str:
-    """Get the Nautilus field schema for data mapping.
+    """
+    Get the Nautilus field schema for data mapping.
 
     Returns the required and optional fields for each data type (bar, quote_tick, trade_tick).
     Use this tool to understand what fields need to be mapped before calling transform_data.
@@ -340,7 +432,8 @@ def get_field_schema() -> str:
 
 @tool
 def validate_strategy_code(code: str) -> str:
-    """Validate Python strategy code using AST whitelist analysis.
+    """
+    Validate Python strategy code using AST whitelist analysis.
 
     Checks that the code:
     - Has no forbidden imports (only nautilus_trader, decimal, pandas, numpy, dataclasses, typing, enum, math allowed)
@@ -370,16 +463,17 @@ def validate_strategy_code(code: str) -> str:
 
 @tool
 async def run_backtest(
-    user_id: str,
     strategy_id: str,
     instrument_id: str,
     data_type: str,
-    bar_type: Optional[str] = None,
-    start_time: Optional[str] = None,
-    end_time: Optional[str] = None,
+    bar_type: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
     starting_balance: str = "1_000_000 USD",
+    config: Annotated[RunnableConfig, "Injected config containing user_id"] = None,
 ) -> str:
-    """Execute a backtest in an isolated subprocess.
+    """
+    Execute a backtest in an isolated subprocess.
 
     Creates a BacktestRunConfig, writes a runner script, and spawns
     a multiprocessing.Process. Returns a task_id for progress polling.
@@ -388,11 +482,12 @@ async def run_backtest(
     progress and retrieve results.
 
     Args:
-        user_id: The user ID running the backtest
         strategy_id: ID of the strategy to backtest
         instrument_id: Instrument ID (e.g., 'BTC/USDT.BINANCE')
         data_type: Type of data: 'bar', 'quote_tick', or 'trade_tick'
-        bar_type: Bar type string for bar data (e.g., '1-HOUR-LAST-EXTERNAL')
+        bar_type: Full bar type string including instrument prefix
+            (e.g., 'BTC/USDT.BINANCE-1-HOUR-LAST-EXTERNAL'). If only the spec part
+            is provided (e.g., '1-HOUR-LAST-EXTERNAL'), it will be auto-prefixed.
         start_time: Backtest start time (ISO 8601, optional)
         end_time: Backtest end time (ISO 8601, optional)
         starting_balance: Starting account balance (e.g., '1_000_000 USD')
@@ -402,23 +497,25 @@ async def run_backtest(
 
     Example:
         task_result = run_backtest(
-            user_id="user-123",
             strategy_id="strategy-456",
             instrument_id="BTC/USDT.BINANCE",
             data_type="bar",
-            bar_type="1-HOUR-LAST-EXTERNAL",
+            bar_type="BTC/USDT.BINANCE-1-HOUR-LAST-EXTERNAL",
             starting_balance="1_000_000 USD"
         )
     """
+    from pathlib import Path
     from uuid import uuid4
 
-    from app.models import BacktestRun, Instrument, Strategy
-    from app.services.backtest_runner import (
-        generate_runner_script,
-        launch_backtest,
-    )
+    from app.config import settings
+    from app.models import BacktestRun
+    from app.models import Instrument
+    from app.models import Strategy
+    from app.services.backtest_runner import generate_runner_script
+    from app.services.backtest_runner import launch_backtest
 
     try:
+        user_id = _get_user_id(config)
         # Validate data_type
         valid_data_types = ["bar", "quote_tick", "trade_tick"]
         if data_type.lower() not in valid_data_types:
@@ -439,7 +536,14 @@ async def run_backtest(
             if not strategy:
                 return f"❌ Strategy '{strategy_id}' not found or does not belong to user."
 
-            # Validate instrument belongs to user
+            # Check strategy file exists on disk
+            if not Path(strategy.file_path).exists():
+                return (
+                    f"❌ Strategy file not found on disk: {strategy.file_path!r}. "
+                    "Please re-save the strategy using save_strategy or update_strategy."
+                )
+
+            # Validate instrument (user's private takes precedence over public)
             result = await session.execute(
                 select(Instrument).where(
                     Instrument.instrument_id == instrument_id,
@@ -448,19 +552,51 @@ async def run_backtest(
             )
             instrument = result.scalar_one_or_none()
 
+            if instrument is None:
+                result = await session.execute(
+                    select(Instrument).where(
+                        Instrument.instrument_id == instrument_id,
+                        Instrument.is_public.is_(True),
+                    )
+                )
+                instrument = result.scalar_one_or_none()
+
             if not instrument:
-                return f"❌ Instrument '{instrument_id}' not found. Please create it first using create_instrument."
+                return (
+                    f"❌ Instrument '{instrument_id}' not found. "
+                    "Please create it first using create_instrument."
+                )
+
+            # Determine catalog path based on instrument ownership
+            if instrument.is_public:
+                # Public instrument: get path from SharedDataset
+                dataset_result = await session.execute(
+                    select(SharedDataset).where(
+                        SharedDataset.instrument_id == instrument_id,
+                        SharedDataset.data_type == data_type.lower(),
+                    )
+                )
+                dataset = dataset_result.scalar_one_or_none()
+                if not dataset:
+                    return (
+                        f"❌ No shared data available for "
+                        f"'{instrument_id}' ({data_type}). "
+                        "Contact admin or upload your own data."
+                    )
+                catalog_path = dataset.catalog_path
+            else:
+                # User's private instrument: use user's data directory
+                catalog_path = str(Path(settings.data_base_dir).absolute() / f"user_{user_id}")
+
+        # Normalise bar_type: if agent omitted the instrument_id prefix, auto-prepend it
+        if bar_type and data_type.lower() == "bar" and not bar_type.startswith(instrument_id):
+            bar_type = f"{instrument_id}-{bar_type}"
 
         # Derive venue from instrument_id (format: SYMBOL.VENUE)
         parts = instrument_id.rsplit(".", 1)
         venue_name = parts[-1] if len(parts) == 2 else instrument_id
 
-        # Catalog path for user's data
-        from pathlib import Path
-
-        from app.config import settings
-
-        catalog_path = str(Path(settings.data_base_dir).absolute() / f"user_{user_id}")
+        # Strategies base dir (absolute)
         strategies_base_dir = str(Path(settings.strategy_base_dir).absolute())
 
         task_id = str(uuid4())
@@ -521,19 +657,22 @@ async def run_backtest(
         )
 
     except Exception as e:
-        return f"❌ Error starting backtest: {str(e)}"
+        return f"❌ Error starting backtest: {e!s}"
 
 
 @tool
-async def get_backtest_results(user_id: str, task_id: str) -> str:
-    """Fetch backtest results by task_id.
+async def get_backtest_results(
+    task_id: str,
+    config: Annotated[RunnableConfig, "Injected config containing user_id"] = None,
+) -> str:
+    """
+    Fetch backtest results by task_id.
 
     Returns current status, progress percentage, and performance metrics
     (total return, Sharpe ratio, max drawdown, win rate, total trades)
     when the backtest completes.
 
     Args:
-        user_id: The user ID
         task_id: The backtest task ID returned by run_backtest
 
     Returns:
@@ -545,13 +684,13 @@ async def get_backtest_results(user_id: str, task_id: str) -> str:
             print("Backtest finished successfully")
     """
     from app.models import BacktestRun
-    from app.services.backtest_runner import (
-        extract_metrics,
-        read_progress,
-        read_result,
-    )
+    from app.services.backtest_runner import RESULTS_DIR
+    from app.services.backtest_runner import extract_metrics
+    from app.services.backtest_runner import read_progress
+    from app.services.backtest_runner import read_result
 
     try:
+        user_id = _get_user_id(config)
         async with async_session_maker() as session:
             # Validate backtest belongs to user
             result = await session.execute(
@@ -590,6 +729,9 @@ async def get_backtest_results(user_id: str, task_id: str) -> str:
 
                                 run.status = "done"
                                 run.progress = 1.0
+                                run.result_file_path = str(
+                                    RESULTS_DIR / f"{task_id}.result.json"
+                                )
                                 run.total_return = metrics.get("total_return")
                                 run.sharpe_ratio = metrics.get("sharpe_ratio")
                                 run.max_drawdown = metrics.get("max_drawdown")
@@ -668,7 +810,458 @@ async def get_backtest_results(user_id: str, task_id: str) -> str:
             return f"Backtest status: {run.status}, Progress: {int(run.progress * 100)}%"
 
     except Exception as e:
-        return f"❌ Error retrieving backtest results: {str(e)}"
+        return f"❌ Error retrieving backtest results: {e!s}"
+
+
+def _format_shared_dataset(ds: SharedDataset) -> str:
+    """Format a single shared dataset for display."""
+    date_range = ""
+    if ds.start_date and ds.end_date:
+        date_range = (
+            f" | Date range: "
+            f"{ds.start_date.strftime('%Y-%m-%d')} ~ "
+            f"{ds.end_date.strftime('%Y-%m-%d')}"
+        )
+    bar_info = f" | Bar spec: {ds.bar_spec}" if ds.bar_spec else ""
+    row_info = f" | Rows: {ds.row_count:,}" if ds.row_count else ""
+    return (
+        f"  - {ds.name}\n"
+        f"    Instrument: {ds.instrument_id} | "
+        f"Type: {ds.data_type}{bar_info}{row_info}{date_range}\n"
+        f"    Description: {ds.description or 'N/A'}"
+    )
+
+
+@tool
+async def list_strategies(
+    config: Annotated[RunnableConfig, "Injected config containing user_id"],
+) -> str:
+    """
+    List all strategies created by the current user.
+
+    Use this tool to find the strategy_id needed for run_backtest.
+    Should be called before running a backtest to know which strategies
+    are available.
+
+    Returns:
+        List of strategies with IDs, names, and class names
+    """
+    try:
+        user_id = _get_user_id(config)
+        async with async_session_maker() as session:
+            result = await session.execute(
+                select(Strategy).where(
+                    Strategy.user_id == user_id,
+                ).order_by(Strategy.created_at.desc())
+            )
+            strategies = result.scalars().all()
+
+            if not strategies:
+                return "No strategies found. Please create a strategy first."
+
+            strategy_list = []
+            for s in strategies:
+                strategy_list.append(
+                    f"  - ID: {s.id}\n"
+                    f"    Name: {s.name}\n"
+                    f"    Class: {s.class_name}\n"
+                    f"    Description: {s.description[:100]}\n"
+                    f"    Created: {s.created_at}"
+                )
+
+            return f"User strategies ({len(strategies)} total):\n" + "\n".join(
+                strategy_list
+            )
+
+    except Exception as e:
+        return f"Error listing strategies: {e!s}"
+
+
+@tool
+async def list_available_data(
+    instrument_id: str | None = None,
+    data_type: str | None = None,
+    config: Annotated[RunnableConfig, "Injected config containing user_id"] = None,
+) -> str:
+    """
+    List all data available for backtesting.
+
+    Returns both public shared datasets and the user's own converted data.
+    Call this tool BEFORE running a backtest to check what data exists.
+
+    Args:
+        instrument_id: Optional filter by instrument ID (e.g., 'IF.CFFEX')
+        data_type: Optional filter by data type ('bar', 'quote_tick', 'trade_tick')
+        config: Injected config containing user_id
+
+    Returns:
+        Combined list of available datasets from shared and user sources
+    """
+    try:
+        user_id = _get_user_id(config)
+        sections = []
+
+        # --- 1. Query shared (public) datasets from DB ---
+        shared_datasets = await _query_shared_datasets(instrument_id, data_type)
+        if shared_datasets:
+            ds_lines = [_format_shared_dataset(ds) for ds in shared_datasets]
+            sections.append(
+                f"\U0001f4e6 Public Shared Datasets ({len(shared_datasets)}):\n"
+                + "\n".join(ds_lines)
+            )
+        else:
+            sections.append("\U0001f4e6 Public Shared Datasets: None found")
+
+        # --- 2. Scan user's own data directory ---
+        user_data_dir = _get_user_data_dir(user_id)
+        sections.append(_format_user_data_section(user_data_dir))
+
+        has_no_data = not shared_datasets and not (
+            user_data_dir.exists()
+            and list(user_data_dir.rglob("*.parquet"))
+        )
+        if has_no_data:
+            sections.append(
+                "\n\U0001f4a1 Tip: Upload a CSV/Excel file and use transform_data "
+                "to convert it, or check if public datasets match your needs."
+            )
+
+        return "\n\n".join(sections)
+
+    except Exception as e:
+        return f"Error listing available data: {e!s}"
+
+
+async def _query_shared_datasets(
+    instrument_id: str | None,
+    data_type: str | None,
+) -> list:
+    """Query shared datasets from the database."""
+    async with async_session_maker() as session:
+        query = select(SharedDataset)
+        if instrument_id:
+            query = query.where(
+                SharedDataset.instrument_id == instrument_id
+            )
+        if data_type:
+            query = query.where(
+                SharedDataset.data_type == data_type.lower()
+            )
+        query = query.order_by(SharedDataset.name)
+        result = await session.execute(query)
+        return list(result.scalars().all())
+
+
+def _get_user_data_dir(user_id: str) -> Path:
+    """Get the user's data directory path."""
+    from pathlib import Path
+
+    from app.config import settings
+
+    return Path(settings.data_base_dir).absolute() / f"user_{user_id}"
+
+
+def _format_user_data_section(user_data_dir: Path) -> str:
+    """Format the user data files section."""
+    if not user_data_dir.exists():
+        return (
+            "\U0001f4c2 User Data Files: No data directory yet. "
+            "Upload and transform data first."
+        )
+
+    parquet_files = sorted(user_data_dir.rglob("*.parquet"))
+    if not parquet_files:
+        return (
+            "\U0001f4c2 User Data Files: No parquet files found. "
+            "Upload and transform data first."
+        )
+
+    file_lines = []
+    for pf in parquet_files:
+        rel = pf.relative_to(user_data_dir)
+        size_kb = pf.stat().st_size / 1024
+        file_lines.append(f"  - {rel} ({size_kb:.1f} KB)")
+    return (
+        f"\U0001f4c2 User Data Files ({len(parquet_files)} parquet files "
+        f"in {user_data_dir}):\n" + "\n".join(file_lines)
+    )
+
+
+@tool
+async def save_strategy(
+    name: str,
+    description: str,
+    source_code: str,
+    config_json: str = "{}",
+    config: Annotated[RunnableConfig, "Injected config containing user_id"] = None,
+) -> str:
+    """
+    Save a generated strategy to the database and file system.
+
+    This tool MUST be called after generating strategy code to persist it.
+    Validates code safety, extracts class names via AST, writes the module
+    to disk, and saves metadata to the database.
+
+    Returns the strategy_id needed for run_backtest.
+
+    Args:
+        name: Human-readable strategy name (e.g., 'Simple MA Crossover')
+        description: Strategy description
+        source_code: Complete Python source code for the strategy
+        config_json: Strategy configuration as JSON string (default '{}')
+
+    Returns:
+        Success message with strategy_id, or error message
+
+    Example:
+        save_strategy(
+            name="Simple MA Strategy",
+            description="Dual EMA crossover strategy for IF futures",
+            source_code="from nautilus_trader...",
+            config_json='{"fast_period": 10, "slow_period": 20}'
+        )
+    """
+    import json
+    from uuid import uuid4
+
+    try:
+        user_id = _get_user_id(config)
+
+        # 1. Parse config_json
+        try:
+            config_dict = json.loads(config_json) if config_json else {}
+        except json.JSONDecodeError as e:
+            return f"❌ Invalid config_json: {e}"
+
+        # 2. Validate source code safety
+        validation_result = validate_strategy(source_code)
+        if not validation_result.valid:
+            return f"❌ Strategy validation failed: {validation_result.error}"
+
+        # 3. Extract class names via AST
+        try:
+            strategy_class_name, config_class_name = extract_class_names(source_code)
+        except StrategyParseError as e:
+            return f"❌ {e}"
+
+        # 4. Write strategy module to disk
+        module_name = f"strategy_{uuid4().hex[:12]}"
+        try:
+            file_path, module_import_path = write_strategy_module(
+                user_id=user_id,
+                strategy_name=name,
+                source_code=source_code,
+                module_name=module_name,
+                class_name=strategy_class_name,
+                config_class_name=config_class_name,
+            )
+        except Exception as e:
+            return f"❌ Failed to write strategy module: {e}"
+
+        # 5. Save to database
+        strategy_id = str(uuid4())
+        async with async_session_maker() as session:
+            strategy = Strategy(
+                id=strategy_id,
+                user_id=user_id,
+                name=name,
+                description=description,
+                module_name=module_name,
+                class_name=strategy_class_name,
+                config_class_name=config_class_name,
+                config_json=config_dict,
+                source_code=source_code,
+                file_path=file_path,
+            )
+            session.add(strategy)
+            await session.commit()
+
+        return (
+            f"✅ Strategy saved successfully!\n\n"
+            f"Strategy ID: {strategy_id}\n"
+            f"Name: {name}\n"
+            f"Class: {strategy_class_name}\n"
+            f"Config Class: {config_class_name}\n"
+            f"File: {file_path}\n\n"
+            f"Use this strategy_id for run_backtest: '{strategy_id}'"
+        )
+
+    except Exception as e:
+        return f"❌ Error saving strategy: {e}"
+
+
+@tool
+async def get_strategy_detail(
+    strategy_id: str,
+    config: Annotated[RunnableConfig, "Injected config containing user_id"] = None,
+) -> str:
+    """
+    Get full details of a strategy including source code.
+
+    Use this to show the user their strategy's current code, configuration,
+    and metadata. Useful before making updates to a strategy.
+
+    Args:
+        strategy_id: The strategy ID to look up
+
+    Returns:
+        Strategy details including source code, or error message
+    """
+    try:
+        user_id = _get_user_id(config)
+        async with async_session_maker() as session:
+            result = await session.execute(
+                select(Strategy).where(
+                    Strategy.id == strategy_id,
+                    Strategy.user_id == user_id,
+                )
+            )
+            strategy = result.scalar_one_or_none()
+
+            if not strategy:
+                return f"❌ Strategy '{strategy_id}' not found or does not belong to user."
+
+            config_str = ""
+            if strategy.config_json:
+                import json
+                config_str = json.dumps(strategy.config_json, indent=2)
+
+            return (
+                f"📋 Strategy Details\n\n"
+                f"ID: {strategy.id}\n"
+                f"Name: {strategy.name}\n"
+                f"Description: {strategy.description}\n"
+                f"Class: {strategy.class_name}\n"
+                f"Config Class: {strategy.config_class_name}\n"
+                f"Module: {strategy.module_name}\n"
+                f"Config: {config_str}\n"
+                f"Created: {strategy.created_at}\n"
+                f"Updated: {strategy.updated_at}\n\n"
+                f"--- Source Code ---\n"
+                f"{strategy.source_code}"
+            )
+
+    except Exception as e:
+        return f"❌ Error retrieving strategy: {e}"
+
+
+@tool
+async def update_strategy(
+    strategy_id: str,
+    source_code: str,
+    name: str | None = None,
+    description: str | None = None,
+    config_json: str | None = None,
+    config: Annotated[RunnableConfig, "Injected config containing user_id"] = None,
+) -> str:
+    """
+    Update an existing strategy with new source code or metadata.
+
+    Re-validates the code, rewrites the file on disk, and updates the
+    database record. The strategy_id remains the same so existing
+    backtest references are preserved.
+
+    Args:
+        strategy_id: ID of the strategy to update
+        source_code: New complete Python source code
+        name: Optional new strategy name
+        description: Optional new strategy description
+        config_json: Optional new config as JSON string
+
+    Returns:
+        Success message or error message
+
+    Example:
+        update_strategy(
+            strategy_id="abc-123",
+            source_code="from nautilus_trader...",
+            name="Updated MA Strategy"
+        )
+    """
+    import json
+    from datetime import datetime
+
+    try:
+        user_id = _get_user_id(config)
+
+        # 1. Look up existing strategy
+        async with async_session_maker() as session:
+            result = await session.execute(
+                select(Strategy).where(
+                    Strategy.id == strategy_id,
+                    Strategy.user_id == user_id,
+                )
+            )
+            strategy = result.scalar_one_or_none()
+
+            if not strategy:
+                return (
+                    f"❌ Strategy '{strategy_id}' not found or "
+                    "does not belong to user."
+                )
+
+            # 2. Validate new source code
+            validation_result = validate_strategy(source_code)
+            if not validation_result.valid:
+                return (
+                    f"❌ Strategy validation failed: "
+                    f"{validation_result.error}"
+                )
+
+            # 3. Extract class names from new code
+            try:
+                strategy_class_name, config_class_name = extract_class_names(
+                    source_code
+                )
+            except StrategyParseError as e:
+                return f"❌ {e}"
+
+            # 4. Rewrite module file (reuse existing module_name)
+            try:
+                file_path, _ = write_strategy_module(
+                    user_id=user_id,
+                    strategy_name=name or strategy.name,
+                    source_code=source_code,
+                    module_name=strategy.module_name,
+                    class_name=strategy_class_name,
+                    config_class_name=config_class_name,
+                )
+            except Exception as e:
+                return f"❌ Failed to write strategy module: {e}"
+
+            # 5. Parse config_json if provided
+            config_dict = strategy.config_json
+            if config_json is not None:
+                try:
+                    config_dict = json.loads(config_json)
+                except json.JSONDecodeError as e:
+                    return f"❌ Invalid config_json: {e}"
+
+            # 6. Update DB record
+            strategy.source_code = source_code
+            strategy.class_name = strategy_class_name
+            strategy.config_class_name = config_class_name
+            strategy.file_path = file_path
+            strategy.config_json = config_dict
+            if name is not None:
+                strategy.name = name
+            if description is not None:
+                strategy.description = description
+            strategy.updated_at = datetime.utcnow()
+
+            await session.commit()
+
+        return (
+            f"✅ Strategy updated successfully!\n\n"
+            f"Strategy ID: {strategy_id}\n"
+            f"Name: {name or strategy.name}\n"
+            f"Class: {strategy_class_name}\n"
+            f"Config Class: {config_class_name}\n"
+            f"File: {file_path}"
+        )
+
+    except Exception as e:
+        return f"❌ Error updating strategy: {e}"
 
 
 # All available tools for the agent
@@ -676,6 +1269,11 @@ AGENT_TOOLS = [
     create_instrument,
     get_instrument,
     list_instruments,
+    save_strategy,
+    get_strategy_detail,
+    update_strategy,
+    list_strategies,
+    list_available_data,
     transform_data,
     get_field_schema,
     validate_strategy_code,

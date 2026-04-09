@@ -2,7 +2,8 @@
 #  Copyright (C) 2025 Nautilus
 # -------------------------------------------------------------------------------------------------
 
-"""Backtest API endpoints.
+"""
+Backtest API endpoints.
 
 POST /api/backtest/                      — start a new backtest
 GET  /api/backtest/                      — list user's backtests
@@ -14,30 +15,37 @@ DELETE /api/backtest/{task_id}           — cancel / delete a backtest
 import asyncio
 import json
 from datetime import datetime
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter
+from fastapi import Depends
+from fastapi import HTTPException
+from fastapi import Query
+from fastapi import status
+from pydantic import BaseModel
+from pydantic import Field
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 
 from app.config import settings
-from app.core.security import get_current_user, get_current_user_from_token
+from app.core.security import get_current_user
+from app.core.security import get_current_user_from_token
 from app.database import async_session_maker
-from app.models import BacktestRun, Instrument, Strategy, User
-from app.services.backtest_runner import (
-    RESULTS_DIR,
-    extract_metrics,
-    generate_runner_script,
-    get_active_task_ids,
-    is_task_alive,
-    launch_backtest,
-    read_progress,
-    read_result,
-    terminate_task,
-)
+from app.models import BacktestRun
+from app.models import Instrument
+from app.models import SharedDataset
+from app.models import Strategy
+from app.models import User
+from app.services.backtest_runner import RESULTS_DIR
+from app.services.backtest_runner import extract_metrics
+from app.services.backtest_runner import generate_runner_script
+from app.services.backtest_runner import launch_backtest
+from app.services.backtest_runner import read_progress
+from app.services.backtest_runner import read_result
+from app.services.backtest_runner import terminate_task
+
 
 router = APIRouter()
 
@@ -51,22 +59,14 @@ class BacktestStartRequest(BaseModel):
     """Request body for starting a backtest."""
 
     strategy_id: str = Field(..., description="ID of the strategy to run")
-    instrument_id: str = Field(
-        ..., description="Instrument ID, e.g. 'BTC/USDT.BINANCE'"
-    )
-    data_type: str = Field(
-        ..., description="Data type: 'bar', 'quote_tick', or 'trade_tick'"
-    )
-    bar_type: Optional[str] = Field(
+    instrument_id: str = Field(..., description="Instrument ID, e.g. 'BTC/USDT.BINANCE'")
+    data_type: str = Field(..., description="Data type: 'bar', 'quote_tick', or 'trade_tick'")
+    bar_type: str | None = Field(
         default=None,
         description="Full bar type string for bar data, e.g. 'BTC/USDT.BINANCE-1-HOUR-LAST-EXTERNAL'",
     )
-    start_time: Optional[str] = Field(
-        default=None, description="Backtest start time (ISO 8601)"
-    )
-    end_time: Optional[str] = Field(
-        default=None, description="Backtest end time (ISO 8601)"
-    )
+    start_time: str | None = Field(default=None, description="Backtest start time (ISO 8601)")
+    end_time: str | None = Field(default=None, description="Backtest end time (ISO 8601)")
     starting_balance: str = Field(
         default="1_000_000 USD", description="Starting account balance, e.g. '1_000_000 USD'"
     )
@@ -80,15 +80,15 @@ class BacktestStatusResponse(BaseModel):
     strategy_id: str
     status: str
     progress: float
-    error_message: Optional[str]
-    result_file_path: Optional[str]
-    total_return: Optional[float]
-    sharpe_ratio: Optional[float]
-    max_drawdown: Optional[float]
-    win_rate: Optional[float]
-    total_trades: Optional[int]
+    error_message: str | None
+    result_file_path: str | None
+    total_return: float | None
+    sharpe_ratio: float | None
+    max_drawdown: float | None
+    win_rate: float | None
+    total_trades: int | None
     started_at: datetime
-    completed_at: Optional[datetime]
+    completed_at: datetime | None
 
     class Config:
         from_attributes = True
@@ -108,9 +108,50 @@ class BacktestStartResponse(BaseModel):
     message: str
 
 
+class AvailableDataResponse(BaseModel):
+    """Response body for available backtest datasets."""
+
+    bar: list[str]
+    quote_tick: bool
+    trade_tick: bool
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _is_progress_stale(snapshot: dict) -> bool:
+    """
+    Return True if the progress timestamp is older than the backtest timeout.
+
+    A stale snapshot means the subprocess stopped updating — either it crashed
+    without writing an error file (e.g. a Rust panic / segfault) or the server
+    was restarted and lost track of the process.
+    """
+    ts_str = snapshot.get("timestamp")
+    if not ts_str:
+        return False
+    try:
+        ts = datetime.fromisoformat(ts_str)
+        age_seconds = (datetime.utcnow() - ts).total_seconds()
+        return age_seconds > settings.backtest_timeout_seconds
+    except Exception:
+        return False
+
+
+async def _mark_stale_as_error(task_id: str) -> None:
+    """Mark a task whose subprocess has silently died as error in the DB."""
+    await _update_backtest_run(
+        task_id,
+        status="error",
+        error_message=(
+            "Backtest subprocess stopped responding. "
+            "It may have crashed (e.g. Rust panic or OOM). "
+            "Check server logs for details."
+        ),
+        completed_at=datetime.utcnow(),
+    )
 
 
 async def _update_backtest_run(
@@ -119,9 +160,7 @@ async def _update_backtest_run(
 ) -> None:
     """Update a BacktestRun record in the DB (called from async context)."""
     async with async_session_maker() as session:
-        result = await session.execute(
-            select(BacktestRun).where(BacktestRun.id == task_id)
-        )
+        result = await session.execute(select(BacktestRun).where(BacktestRun.id == task_id))
         run = result.scalar_one_or_none()
         if run is None:
             return
@@ -178,7 +217,8 @@ async def start_backtest(
     request: BacktestStartRequest,
     current_user: User = Depends(get_current_user),
 ) -> dict:
-    """Start a new backtest run in an isolated subprocess.
+    """
+    Start a new backtest run in an isolated subprocess.
 
     Validates strategy and instrument, generates a runner script, spawns
     a child process, creates a ``BacktestRun`` DB record, and returns the
@@ -199,35 +239,91 @@ async def start_backtest(
                 detail=f"Strategy {request.strategy_id!r} not found",
             )
 
-        # --- validate instrument belongs to user ---
-        inst_result = await session.execute(
-            select(Instrument).where(
-                Instrument.instrument_id == request.instrument_id,
-                Instrument.user_id == current_user.id,
+        # --- check strategy file exists on disk ---
+        if not Path(strategy.file_path).exists():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    f"Strategy file not found on disk: {strategy.file_path!r}. "
+                    "Re-save the strategy."
+                ),
+            )
+
+        # --- determine catalog path: shared dataset takes priority over private ---
+        # First, check if there is a shared dataset for this instrument + data_type.
+        # The instrument_id in the request may be a specific contract (e.g. IF2409.CFFEX)
+        # while SharedDataset may be keyed on a generic id (e.g. IF.CFFEX).  We check
+        # both the exact match and a venue-level match (SYMBOL prefix stripped to root).
+        parts_req = request.instrument_id.rsplit(".", 1)
+        venue_from_req = parts_req[-1] if len(parts_req) == 2 else request.instrument_id
+
+        # Look up shared dataset by venue only (data_type in the catalog may differ from
+        # what the user selected, e.g. raw "trade_tick" converted to "quote_tick").
+        dataset_result = await session.execute(
+            select(SharedDataset).where(
+                SharedDataset.venue == venue_from_req,
             )
         )
-        instrument = inst_result.scalar_one_or_none()
-        if instrument is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Instrument {request.instrument_id!r} not found",
+        dataset = dataset_result.scalar_one_or_none()
+
+        if dataset is not None:
+            # Use shared catalog; catalog_path is already absolute from the conversion script
+            catalog_path = str(Path(dataset.catalog_path).absolute())
+            # Resolve instrument metadata: prefer exact match, then public by venue,
+            # then fall back to the user's own private instrument.
+            inst_result = await session.execute(
+                select(Instrument).where(
+                    Instrument.instrument_id == request.instrument_id,
+                    Instrument.user_id == current_user.id,
+                )
+            )
+            instrument = inst_result.scalar_one_or_none()
+
+            if instrument is None:
+                inst_result = await session.execute(
+                    select(Instrument).where(
+                        Instrument.is_public.is_(True),
+                        Instrument.venue == venue_from_req,
+                    )
+                )
+                instrument = inst_result.scalar_one_or_none()
+
+            if instrument is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=(
+                        f"Instrument {request.instrument_id!r} not found. "
+                        f"Please create it first via the Instrument page or chat agent."
+                    ),
+                )
+        else:
+            # No shared dataset — fall back to user's private data directory
+            inst_result = await session.execute(
+                select(Instrument).where(
+                    Instrument.instrument_id == request.instrument_id,
+                    Instrument.user_id == current_user.id,
+                )
+            )
+            instrument = inst_result.scalar_one_or_none()
+            if instrument is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Instrument {request.instrument_id!r} not found",
+                )
+            catalog_path = str(
+                Path(settings.data_base_dir).absolute() / f"user_{current_user.id}"
             )
 
     # --- derive venue from instrument_id (format: SYMBOL.VENUE) ---
-    parts = request.instrument_id.rsplit(".", 1)
-    venue_name = parts[-1] if len(parts) == 2 else request.instrument_id
+    venue_name = venue_from_req
 
-    # --- catalog path for this user's data ---
-    catalog_path = str((
-        (lambda p: p.absolute())(
-            __import__("pathlib").Path(settings.data_base_dir) / f"user_{current_user.id}"
-        )
-    ))
+    # When using a shared dataset the actual catalog data_type may differ from what
+    # the user requested (e.g. user picks "trade_tick" but catalog stores "quote_tick").
+    # Use the dataset's data_type so BacktestDataConfig loads the right data class.
+    effective_data_type = dataset.data_type if dataset is not None else request.data_type
 
     # --- strategies base dir (absolute) ---
-    strategies_base_dir = str(
-        __import__("pathlib").Path(settings.strategy_base_dir).absolute()
-    )
+    strategies_base_dir = str(Path(settings.strategy_base_dir).absolute())
 
     task_id = str(uuid4())
 
@@ -241,7 +337,7 @@ async def start_backtest(
         strategy_config_json=strategy.config_json,
         instrument_id=request.instrument_id,
         venue_name=venue_name,
-        data_type=request.data_type,
+        data_type=effective_data_type,
         catalog_path=catalog_path,
         strategies_base_dir=strategies_base_dir,
         starting_balance=request.starting_balance,
@@ -291,7 +387,99 @@ async def list_backtests(
         )
         runs = result.scalars().all()
 
+    # Detect and fix any stale/crashed running tasks
+    for run in runs:
+        if run.status != "running":
+            continue
+        progress_snapshot = read_progress(run.id)
+        if progress_snapshot:
+            file_status = progress_snapshot.get("status", "running")
+            if file_status in ("done", "error"):
+                await _finalize_backtest(run.id)
+            elif _is_progress_stale(progress_snapshot):
+                await _mark_stale_as_error(run.id)
+        else:
+            started_age = (datetime.utcnow() - run.started_at).total_seconds()
+            if started_age > settings.backtest_timeout_seconds:
+                await _mark_stale_as_error(run.id)
+
+    # Re-fetch after potential status updates
+    async with async_session_maker() as session:
+        result2 = await session.execute(
+            select(BacktestRun)
+            .where(BacktestRun.user_id == current_user.id)
+            .order_by(BacktestRun.started_at.desc())
+        )
+        runs = result2.scalars().all()
+
     return {"backtests": runs, "total": len(runs)}
+
+
+@router.get("/available-data", response_model=AvailableDataResponse)
+async def get_available_data(
+    instrument_id: str,
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """Get all available datasets (shared and user) for a specific instrument."""
+    bar_types: set[str] = set()
+    has_quote_tick = False
+    has_trade_tick = False
+
+    # Derive venue from instrument_id for shared dataset lookup
+    _parts = instrument_id.rsplit(".", 1)
+    venue_key = _parts[-1] if len(_parts) == 2 else instrument_id
+
+    async with async_session_maker() as session:
+        # Check SharedDataset (public data) — match by venue so that specific
+        # contract IDs (e.g. IF2409.CFFEX) also surface the shared IF dataset.
+        result = await session.execute(
+            select(SharedDataset).where(
+                (SharedDataset.instrument_id == instrument_id)
+                | (SharedDataset.venue == venue_key)
+            )
+        )
+        shared_datasets = result.scalars().all()
+
+        for ds in shared_datasets:
+            if ds.data_type == "bar" and ds.bar_spec:
+                full_bar_type = f"{instrument_id}-{ds.bar_spec}"
+                if not ds.bar_spec.startswith(f"{instrument_id}-"):
+                    bar_types.add(full_bar_type)
+                else:
+                    bar_types.add(ds.bar_spec)
+            elif ds.data_type == "quote_tick":
+                has_quote_tick = True
+            elif ds.data_type == "trade_tick":
+                has_trade_tick = True
+
+    # Scan User Private Data
+    from app.config import settings
+
+    user_data_dir = Path(settings.data_base_dir).absolute() / f"user_{current_user.id}"
+
+    if user_data_dir.exists():
+        bar_dir = user_data_dir / "bar"
+        if bar_dir.exists():
+            for child in bar_dir.iterdir():
+                if child.is_dir() and child.name.startswith(instrument_id):
+                    # Check if actually contains parquet
+                    if any(child.glob("*.parquet")):
+                        bar_types.add(child.name)
+
+        quote_tick_dir = user_data_dir / "quote_tick" / instrument_id
+        if quote_tick_dir.exists() and any(quote_tick_dir.glob("*.parquet")):
+            has_quote_tick = True
+
+        trade_tick_dir = user_data_dir / "trade_tick" / instrument_id
+        if trade_tick_dir.exists() and any(trade_tick_dir.glob("*.parquet")):
+            has_trade_tick = True
+
+    # Sort descending, so 1-MINUTE is usually preferred but doesn't matter, just sorted
+    return {
+        "bar": sorted(list(bar_types)),
+        "quote_tick": has_quote_tick,
+        "trade_tick": has_trade_tick,
+    }
 
 
 @router.get("/{task_id}", response_model=BacktestStatusResponse)
@@ -321,9 +509,28 @@ async def get_backtest(
         if progress_snapshot:
             run.progress = progress_snapshot.get("progress", run.progress)
             file_status = progress_snapshot.get("status", "running")
-            if file_status in ("done", "error") and run.status == "running":
-                # Subprocess finished but DB not yet updated – finalise now
+            if file_status in ("done", "error"):
+                # Subprocess finished but DB not yet updated - finalise now
                 await _finalize_backtest(task_id)
+                async with async_session_maker() as session:
+                    result2 = await session.execute(
+                        select(BacktestRun).where(BacktestRun.id == task_id)
+                    )
+                    run = result2.scalar_one_or_none()
+            elif _is_progress_stale(progress_snapshot):
+                # Subprocess stopped updating — it likely crashed silently
+                await _mark_stale_as_error(task_id)
+                async with async_session_maker() as session:
+                    result2 = await session.execute(
+                        select(BacktestRun).where(BacktestRun.id == task_id)
+                    )
+                    run = result2.scalar_one_or_none()
+        else:
+            # No progress file and no result file — subprocess crashed before
+            # writing anything. Mark as error if the run is old enough.
+            started_age = (datetime.utcnow() - run.started_at).total_seconds()
+            if started_age > settings.backtest_timeout_seconds:
+                await _mark_stale_as_error(task_id)
                 async with async_session_maker() as session:
                     result2 = await session.execute(
                         select(BacktestRun).where(BacktestRun.id == task_id)
@@ -357,9 +564,7 @@ async def cancel_backtest(
     terminate_task(task_id)
 
     async with async_session_maker() as session:
-        result2 = await session.execute(
-            select(BacktestRun).where(BacktestRun.id == task_id)
-        )
+        result2 = await session.execute(select(BacktestRun).where(BacktestRun.id == task_id))
         run2 = result2.scalar_one_or_none()
         if run2:
             await session.delete(run2)
@@ -371,7 +576,8 @@ async def backtest_progress_sse(
     task_id: str,
     token: str = Query(..., description="JWT access token"),
 ) -> EventSourceResponse:
-    """Server-Sent Events endpoint streaming real-time backtest progress.
+    """
+    Server-Sent Events endpoint streaming real-time backtest progress.
 
     Clients connect here with ``?token=<jwt>`` (standard bearer header cannot
     be set for SSE in browsers).  The stream sends progress objects every 500 ms
@@ -432,35 +638,51 @@ async def backtest_progress_sse(
             file_status = snapshot.get("status", "running")
 
             if file_status == "done":
-                # Persist metrics to DB before closing the stream
-                await _finalize_backtest(task_id)
+                # Shield DB write from SSE cancel scope so the connection
+                # is not left in a broken state in the pool.
+                try:
+                    await asyncio.shield(_finalize_backtest(task_id))
+                except asyncio.CancelledError:
+                    pass
                 return
 
             if file_status == "error":
                 error_msg = snapshot.get("message", "Unknown error")
-                await _update_backtest_run(
-                    task_id,
-                    status="error",
-                    error_message=error_msg,
-                    completed_at=datetime.utcnow(),
-                )
+                try:
+                    await asyncio.shield(
+                        _update_backtest_run(
+                            task_id,
+                            status="error",
+                            error_message=error_msg,
+                            completed_at=datetime.utcnow(),
+                        )
+                    )
+                except asyncio.CancelledError:
+                    pass
                 return
 
         # Timeout reached
         terminate_task(task_id)
-        await _update_backtest_run(
-            task_id,
-            status="error",
-            error_message=f"Backtest timed out after {timeout_seconds}s",
-            completed_at=datetime.utcnow(),
-        )
+        try:
+            await asyncio.shield(
+                _update_backtest_run(
+                    task_id,
+                    status="error",
+                    error_message=f"Backtest timed out after {timeout_seconds}s",
+                    completed_at=datetime.utcnow(),
+                )
+            )
+        except asyncio.CancelledError:
+            pass
         yield {
-            "data": json.dumps({
-                "task_id": task_id,
-                "progress": -1.0,
-                "message": f"Timeout after {timeout_seconds}s",
-                "status": "error",
-            })
+            "data": json.dumps(
+                {
+                    "task_id": task_id,
+                    "progress": -1.0,
+                    "message": f"Timeout after {timeout_seconds}s",
+                    "status": "error",
+                }
+            )
         }
 
     return EventSourceResponse(event_generator())

@@ -4,14 +4,20 @@
 
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter
+from fastapi import Depends
+from fastapi import HTTPException
+from fastapi import status
+from pydantic import BaseModel
+from pydantic import Field
+from sqlalchemy import or_
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import get_current_user
 from app.database import async_session_maker
-from app.models import Instrument, User
+from app.models import Instrument
+from app.models import User
+
 
 router = APIRouter()
 
@@ -34,14 +40,14 @@ class InstrumentBase(BaseModel):
 class InstrumentCreate(InstrumentBase):
     """Schema for creating a new instrument."""
 
-    pass
 
 
 class InstrumentResponse(InstrumentBase):
     """Schema for instrument response."""
 
     id: str
-    user_id: str
+    user_id: str | None = None
+    is_public: bool = False
 
     class Config:
         from_attributes = True
@@ -117,10 +123,15 @@ async def get_instrument_presets() -> List[InstrumentPreset]:
 
 @router.get("/", response_model=List[InstrumentResponse])
 async def list_instruments(current_user: User = Depends(get_current_user)) -> List[Instrument]:
-    """List all instruments for the current user."""
+    """List all instruments for the current user (includes public instruments)."""
     async with async_session_maker() as session:
         result = await session.execute(
-            select(Instrument).where(Instrument.user_id == current_user.id)
+            select(Instrument).where(
+                or_(
+                    Instrument.user_id == current_user.id,
+                    Instrument.is_public.is_(True),
+                )
+            )
         )
         instruments = result.scalars().all()
         return list(instruments)
@@ -167,11 +178,15 @@ async def create_instrument(
 async def get_instrument(
     instrument_id: str, current_user: User = Depends(get_current_user)
 ) -> Instrument:
-    """Get a specific instrument by ID."""
+    """Get a specific instrument by ID (includes public instruments)."""
     async with async_session_maker() as session:
         result = await session.execute(
             select(Instrument).where(
-                Instrument.id == instrument_id, Instrument.user_id == current_user.id
+                Instrument.id == instrument_id,
+                or_(
+                    Instrument.user_id == current_user.id,
+                    Instrument.is_public.is_(True),
+                ),
             )
         )
         instrument = result.scalar_one_or_none()

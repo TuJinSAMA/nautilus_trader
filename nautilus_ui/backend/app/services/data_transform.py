@@ -5,17 +5,18 @@
 """Data transformation service for converting CSV/Excel to Nautilus Parquet format."""
 
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any
+from typing import Dict
+from typing import List
 
 import pandas as pd
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
+from pydantic import Field
 
 from nautilus_trader.persistence.catalog.parquet import ParquetDataCatalog
-from nautilus_trader.persistence.wranglers_v2 import (
-    BarDataWranglerV2,
-    QuoteTickDataWranglerV2,
-    TradeTickDataWranglerV2,
-)
+from nautilus_trader.persistence.wranglers_v2 import BarDataWranglerV2
+from nautilus_trader.persistence.wranglers_v2 import QuoteTickDataWranglerV2
+from nautilus_trader.persistence.wranglers_v2 import TradeTickDataWranglerV2
 
 
 class FieldMapping(BaseModel):
@@ -30,9 +31,9 @@ class TransformResult(BaseModel):
 
     success: bool
     message: str
-    rows_processed: Optional[int] = None
-    output_path: Optional[str] = None
-    error: Optional[str] = None
+    rows_processed: int | None = None
+    output_path: str | None = None
+    error: str | None = None
 
 
 # Nautilus schema field definitions
@@ -123,7 +124,7 @@ def apply_field_mappings(
 
 def create_bar_type(
     instrument_id: str,
-    bar_spec: Optional[str] = "1-HOUR-LAST-EXTERNAL",
+    bar_spec: str | None = "1-HOUR-LAST-EXTERNAL",
 ) -> str:
     """
     Create a bar type specification for BarDataWranglerV2.
@@ -146,8 +147,8 @@ def transform_csv_to_parquet(
     field_mappings: List[FieldMapping],
     price_precision: int,
     size_precision: int,
-    bar_spec: Optional[str] = "1-HOUR-LAST-EXTERNAL",
-    output_dir: Optional[str] = None,
+    bar_spec: str | None = "1-HOUR-LAST-EXTERNAL",
+    output_dir: str | None = None,
 ) -> TransformResult:
     """
     Transform a CSV/Excel file to Nautilus Parquet format.

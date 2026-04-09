@@ -2,7 +2,8 @@
 #  Copyright (C) 2025 Nautilus
 # -------------------------------------------------------------------------------------------------
 
-"""Backtest subprocess runner service.
+"""
+Backtest subprocess runner service.
 
 Architecture:
 - Each backtest runs in an isolated multiprocessing.Process (BacktestNode is unsendable).
@@ -12,16 +13,12 @@ Architecture:
 - A background asyncio task polls for completed subprocesses and persists results to DB.
 """
 
-import asyncio
 import importlib.util
 import json
 import multiprocessing as mp
-import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
-
-from app.config import settings
+from typing import Any
 
 
 # ---------------------------------------------------------------------------
@@ -73,7 +70,8 @@ def subprocess_run_backtest(
     runner_script_path: str,
     result_dir: str,
 ) -> None:
-    """Target function for multiprocessing.Process.
+    """
+    Target function for multiprocessing.Process.
 
     Imports BacktestNode fresh in the child process (required because
     BacktestNode is Rust-native and unsendable across threads/processes).
@@ -95,7 +93,7 @@ def subprocess_run_backtest(
 
         _write_progress(progress_file, task_id, 0.3, "Building backtest engine")
 
-        from nautilus_trader.backtest.node import BacktestNode  # noqa: PLC0415
+        from nautilus_trader.backtest.node import BacktestNode
 
         node = BacktestNode(configs=[runner_module.run_config])
         node.build()
@@ -154,11 +152,12 @@ def generate_runner_script(
     catalog_path: str,
     strategies_base_dir: str,
     starting_balance: str = "1_000_000 USD",
-    bar_type: Optional[str] = None,
-    start_time: Optional[str] = None,
-    end_time: Optional[str] = None,
+    bar_type: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
 ) -> str:
-    """Generate a self-contained Python runner script for the backtest subprocess.
+    """
+    Generate a self-contained Python runner script for the backtest subprocess.
 
     The script exposes a ``run_config`` (``BacktestRunConfig``) that the
     subprocess imports and executes via ``BacktestNode``.
@@ -170,15 +169,19 @@ def generate_runner_script(
     data_cls_str = _DATA_CLS_MAP.get(data_type.lower(), "nautilus_trader.model.data:Bar")
     config_json_repr = json.dumps(strategy_config_json)
 
+    # Extract base currency from starting_balance (e.g. "1_000_000 CNY" → "CNY")
+    balance_parts = starting_balance.strip().split()
+    base_currency = balance_parts[-1] if len(balance_parts) >= 2 else "USD"
+
     # Build optional data config lines
     data_config_extras: list[str] = []
     if data_type.lower() == "bar" and bar_type:
         # Use bar_types list to avoid the -EXTERNAL suffix duplication in BacktestDataConfig
-        data_config_extras.append(f"    bar_types=[{repr(bar_type)}],")
+        data_config_extras.append(f"    bar_types=[{bar_type!r}],")
     if start_time:
-        data_config_extras.append(f"    start_time={repr(start_time)},")
+        data_config_extras.append(f"    start_time={start_time!r},")
     if end_time:
-        data_config_extras.append(f"    end_time={repr(end_time)},")
+        data_config_extras.append(f"    end_time={end_time!r},")
 
     data_config_block = "\n".join(data_config_extras)
 
@@ -188,8 +191,9 @@ def generate_runner_script(
     script = f"""\
 # Auto-generated backtest runner — task_id={task_id}
 # Generated at {datetime.utcnow().isoformat()}
+import json
 import sys
-sys.path.insert(0, {repr(strategies_base_dir)})
+sys.path.insert(0, {strategies_base_dir!r})
 
 from nautilus_trader.backtest.config import (
     BacktestRunConfig,
@@ -197,31 +201,33 @@ from nautilus_trader.backtest.config import (
     BacktestVenueConfig,
     BacktestDataConfig,
 )
+from nautilus_trader.common.config import LoggingConfig
 from nautilus_trader.trading.config import ImportableStrategyConfig
 
 venue_config = BacktestVenueConfig(
-    name={repr(venue_name)},
+    name={venue_name!r},
     oms_type="NETTING",
-    account_type="CASH",
-    starting_balances=[{repr(starting_balance)}],
+    account_type="MARGIN",
+    base_currency={base_currency!r},
+    starting_balances=[{starting_balance!r}],
 )
 
 data_config = BacktestDataConfig(
-    catalog_path={repr(catalog_path)},
-    data_cls={repr(data_cls_str)},
-    instrument_id={repr(instrument_id)},
+    catalog_path={catalog_path!r},
+    data_cls={data_cls_str!r},
+    instrument_id={instrument_id!r},
 {data_config_block}
 )
 
 strategy_config = ImportableStrategyConfig(
-    strategy_path={repr(strategy_path_str)},
-    config_path={repr(config_path_str)},
-    config={config_json_repr},
+    strategy_path={strategy_path_str!r},
+    config_path={config_path_str!r},
+    config=json.loads({config_json_repr!r}),
 )
 
 engine_config = BacktestEngineConfig(
     strategies=[strategy_config],
-    bypass_logging=True,
+    logging=LoggingConfig(log_level="ERROR"),
 )
 
 run_config = BacktestRunConfig(
@@ -241,7 +247,7 @@ run_config = BacktestRunConfig(
 # ---------------------------------------------------------------------------
 
 
-def read_progress(task_id: str) -> Optional[dict]:
+def read_progress(task_id: str) -> dict | None:
     """Return the latest progress snapshot for *task_id*, or None."""
     path = RESULTS_DIR / f"{task_id}.progress.json"
     if not path.exists():
@@ -252,7 +258,7 @@ def read_progress(task_id: str) -> Optional[dict]:
         return None
 
 
-def read_result(task_id: str) -> Optional[dict]:
+def read_result(task_id: str) -> dict | None:
     """Return the result data for a completed *task_id*, or None."""
     path = RESULTS_DIR / f"{task_id}.result.json"
     if not path.exists():
@@ -273,7 +279,8 @@ def launch_backtest(
     user_id: str,
     runner_script_path: str,
 ) -> mp.Process:
-    """Spawn the backtest subprocess and register it in *_active_tasks*.
+    """
+    Spawn the backtest subprocess and register it in *_active_tasks*.
 
     Returns the spawned ``Process`` object.
     """
@@ -326,8 +333,9 @@ def get_active_task_ids() -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def extract_metrics(result_data: dict) -> dict[str, Optional[float]]:
-    """Extract key performance metrics from a BacktestResult dict.
+def extract_metrics(result_data: dict) -> dict[str, float | None]:
+    """
+    Extract key performance metrics from a BacktestResult dict.
 
     NautilusTrader stores P&L stats in ``stats_pnls`` (keyed by currency) and
     return stats in ``stats_returns``.  We extract best-effort values.
@@ -340,7 +348,7 @@ def extract_metrics(result_data: dict) -> dict[str, Optional[float]]:
     if stats_pnls:
         pnl_stats = next(iter(stats_pnls.values()), {})
 
-    def _get(d: dict, *keys: str) -> Optional[float]:
+    def _get(d: dict, *keys: str) -> float | None:
         for k in keys:
             v = d.get(k)
             if v is not None:
@@ -351,9 +359,9 @@ def extract_metrics(result_data: dict) -> dict[str, Optional[float]]:
         return None
 
     return {
-        "total_return": _get(stats_returns, "PnL%", "Total PnL%", "Total Return%"),
+        "total_return": _get(pnl_stats, "PnL% (total)", "PnL%", "Total PnL%"),
         "sharpe_ratio": _get(stats_returns, "Sharpe Ratio (252 days)", "Sharpe Ratio"),
-        "max_drawdown": _get(stats_returns, "Max Drawdown%", "Max Drawdown"),
-        "win_rate": _get(pnl_stats, "Win Rate%", "Win Rate"),
+        "max_drawdown": _get(stats_returns, "Max Drawdown", "Max Drawdown%"),
+        "win_rate": _get(pnl_stats, "Win Rate", "Win Rate%"),
         "total_trades": result_data.get("total_positions"),
     }

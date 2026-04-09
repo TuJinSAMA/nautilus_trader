@@ -4,7 +4,6 @@
 
 """Strategy module writer service."""
 
-import os
 import sys
 from pathlib import Path
 from typing import Tuple
@@ -18,7 +17,6 @@ STRATEGIES_BASE_DIR = Path("strategies")
 class StrategyWriterError(Exception):
     """Error writing strategy module."""
 
-    pass
 
 
 def write_strategy_module(
@@ -29,7 +27,8 @@ def write_strategy_module(
     class_name: str,
     config_class_name: str,
 ) -> Tuple[str, str]:
-    """Write a strategy module to disk after validation.
+    """
+    Write a strategy module to disk after validation.
 
     Args:
         user_id: User ID creating the strategy
@@ -56,7 +55,7 @@ def write_strategy_module(
 
     try:
         file_path.write_text(source_code, encoding="utf-8")
-    except IOError as e:
+    except OSError as e:
         raise StrategyWriterError(f"Failed to write strategy file: {e}")
 
     module_import_path = f"user_{user_id}.{module_name}"
@@ -68,7 +67,8 @@ def write_strategy_module(
 
 
 def ensure_strategy_dir(user_id: str) -> Path:
-    """Ensure the user's strategy directory exists.
+    """
+    Ensure the user's strategy directory exists.
 
     Args:
         user_id: User ID
@@ -82,7 +82,8 @@ def ensure_strategy_dir(user_id: str) -> Path:
 
 
 def delete_strategy_module(user_id: str, module_name: str) -> None:
-    """Delete a strategy module file.
+    """
+    Delete a strategy module file.
 
     Args:
         user_id: User ID
@@ -98,12 +99,13 @@ def delete_strategy_module(user_id: str, module_name: str) -> None:
 
     try:
         file_path.unlink()
-    except IOError as e:
+    except OSError as e:
         raise StrategyWriterError(f"Failed to delete strategy file: {e}")
 
 
 def get_strategy_module_path(user_id: str, module_name: str) -> Path:
-    """Get the filesystem path for a strategy module.
+    """
+    Get the filesystem path for a strategy module.
 
     Args:
         user_id: User ID

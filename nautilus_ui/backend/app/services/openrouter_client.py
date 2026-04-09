@@ -4,9 +4,9 @@
 
 """OpenRouter LLM client wrapper for LangChain integration."""
 
+from app.config import settings
 from langchain_openrouter import ChatOpenRouter
 
-from app.config import settings
 
 # System prompt for the trading strategy assistant
 SYSTEM_PROMPT = """You are a trading strategy assistant for NautilusTrader.
@@ -26,7 +26,8 @@ Important rules:
 
 
 def create_openrouter_client() -> ChatOpenRouter:
-    """Create and configure OpenRouter LLM client.
+    """
+    Create and configure OpenRouter LLM client.
 
     Returns:
         ChatOpenRouter: Configured LangChain OpenRouter client
@@ -40,7 +41,7 @@ def create_openrouter_client() -> ChatOpenRouter:
     return ChatOpenRouter(
         model=settings.openrouter_model,
         openrouter_api_key=settings.openrouter_api_key,
-        openrouter_base_url=settings.openrouter_base_url,
+        base_url=settings.openrouter_base_url,
         max_tokens=4096,
     )
 
@@ -50,7 +51,8 @@ _openrouter_client_instance: ChatOpenRouter | None = None
 
 
 def get_openrouter_client() -> ChatOpenRouter:
-    """Get the singleton OpenRouter client instance.
+    """
+    Get the singleton OpenRouter client instance.
 
     Creates the client on first call and caches it for subsequent calls.
 

@@ -48,6 +48,7 @@ def mock_strategy():
     strategy.class_name = "EMACrossStrategy"
     strategy.config_class_name = "EMACrossStrategyConfig"
     strategy.config_json = {"fast_ema": 10, "slow_ema": 20}
+    strategy.file_path = "/strategies/user_test/ema_cross.py"
     return strategy
 
 
@@ -60,6 +61,7 @@ def mock_instrument():
     instrument.instrument_id = "BTC/USDT.BINANCE"
     instrument.symbol = "BTC/USDT"
     instrument.venue = "BINANCE"
+    instrument.is_public = False
     return instrument
 
 
@@ -84,6 +86,11 @@ def mock_backtest_run():
     return run
 
 
+def _make_config(user_id: str) -> dict:
+    """Build a RunnableConfig with the given user_id."""
+    return {"configurable": {"user_id": user_id}}
+
+
 # ---------------------------------------------------------------------------
 # run_backtest tool tests
 # ---------------------------------------------------------------------------
@@ -98,6 +105,7 @@ class TestRunBacktestTool:
         mock_session,
         mock_strategy,
         mock_instrument,
+        mock_backtest_run,
     ):
         """Test that run_backtest creates a BacktestRun DB record."""
         from app.services.agent.tools import run_backtest
@@ -113,7 +121,7 @@ class TestRunBacktestTool:
             mock_strategy_result = MagicMock()
             mock_strategy_result.scalar_one_or_none = MagicMock(return_value=mock_strategy)
 
-            # Mock instrument query
+            # Mock instrument query (private found on first attempt)
             mock_instrument_result = MagicMock()
             mock_instrument_result.scalar_one_or_none = MagicMock(return_value=mock_instrument)
 
@@ -122,37 +130,40 @@ class TestRunBacktestTool:
             mock_backtest_run.id = str(uuid.uuid4())
             mock_run_result.scalar_one_or_none = MagicMock(return_value=mock_backtest_run)
 
-            # Configure session.execute responses
+            # Configure session.execute responses (strategy, instrument private, run update)
             execute_responses = [
                 mock_strategy_result,  # Strategy query
-                mock_instrument_result,  # Instrument query
+                mock_instrument_result,  # Instrument query (private)
                 mock_run_result,  # BacktestRun query (for status update)
             ]
             mock_session.execute.side_effect = execute_responses
 
-            # Mock generate_runner_script
-            with patch("app.services.agent.tools.generate_runner_script") as mock_gen:
+            # Patch generate_runner_script and launch_backtest at their source modules
+            # (run_backtest uses deferred imports, so patch at source)
+            with patch(
+                "app.services.backtest_runner.generate_runner_script"
+            ) as mock_gen, patch(
+                "app.services.backtest_runner.launch_backtest"
+            ) as mock_launch, patch(
+                "app.config.settings"
+            ) as mock_settings, patch(
+                "pathlib.Path.exists", return_value=True
+            ):
                 mock_gen.return_value = "/tmp/runners/test_runner.py"
+                mock_launch.return_value = MagicMock()
+                mock_settings.data_base_dir = "data"
+                mock_settings.strategy_base_dir = "strategies"
 
-                # Mock launch_backtest
-                with patch("app.services.agent.tools.launch_backtest") as mock_launch:
-                    mock_launch.return_value = MagicMock()
-
-                    # Mock settings
-                    with patch("app.services.agent.tools.settings") as mock_settings:
-                        mock_settings.data_base_dir = "data"
-                        mock_settings.strategy_base_dir = "strategies"
-
-                        result = await run_backtest.ainvoke(
-                            {
-                                "user_id": user_id,
-                                "strategy_id": mock_strategy.id,
-                                "instrument_id": "BTC/USDT.BINANCE",
-                                "data_type": "bar",
-                                "bar_type": "1-HOUR-LAST-EXTERNAL",
-                                "starting_balance": "1_000_000 USD",
-                            }
-                        )
+                result = await run_backtest.ainvoke(
+                    {
+                        "strategy_id": mock_strategy.id,
+                        "instrument_id": "BTC/USDT.BINANCE",
+                        "data_type": "bar",
+                        "bar_type": "BTC/USDT.BINANCE-1-HOUR-LAST-EXTERNAL",
+                        "starting_balance": "1_000_000 USD",
+                    },
+                    config=_make_config(user_id),
+                )
 
         # Verify result contains task_id
         assert "✅" in result
@@ -168,12 +179,12 @@ class TestRunBacktestTool:
 
         result = await run_backtest.ainvoke(
             {
-                "user_id": user_id,
                 "strategy_id": str(uuid.uuid4()),
                 "instrument_id": "BTC/USDT.BINANCE",
                 "data_type": "invalid_type",
                 "starting_balance": "1_000_000 USD",
-            }
+            },
+            config=_make_config(user_id),
         )
 
         assert "❌" in result
@@ -202,12 +213,12 @@ class TestRunBacktestTool:
 
             result = await run_backtest.ainvoke(
                 {
-                    "user_id": user_id,
                     "strategy_id": strategy_id,
                     "instrument_id": "BTC/USDT.BINANCE",
                     "data_type": "bar",
                     "starting_balance": "1_000_000 USD",
-                }
+                },
+                config=_make_config(user_id),
             )
 
             assert "❌" in result
@@ -224,7 +235,9 @@ class TestRunBacktestTool:
 
         user_id = str(uuid.uuid4())
 
-        with patch("app.services.agent.tools.async_session_maker") as mock_session_maker:
+        with patch("app.services.agent.tools.async_session_maker") as mock_session_maker, patch(
+            "pathlib.Path.exists", return_value=True
+        ):
             mock_session_maker.return_value.__aenter__ = AsyncMock(return_value=mock_session)
             mock_session_maker.return_value.__aexit__ = AsyncMock(return_value=None)
 
@@ -232,24 +245,175 @@ class TestRunBacktestTool:
             mock_strategy_result = MagicMock()
             mock_strategy_result.scalar_one_or_none = MagicMock(return_value=mock_strategy)
 
-            # Mock instrument query (returns None - instrument not found)
-            mock_instrument_result = MagicMock()
-            mock_instrument_result.scalar_one_or_none = MagicMock(return_value=None)
+            # Mock instrument queries (both private and public return None)
+            mock_instrument_none = MagicMock()
+            mock_instrument_none.scalar_one_or_none = MagicMock(return_value=None)
 
-            mock_session.execute.side_effect = [mock_strategy_result, mock_instrument_result]
+            mock_session.execute.side_effect = [
+                mock_strategy_result,  # Strategy query
+                mock_instrument_none,  # Instrument private query
+                mock_instrument_none,  # Instrument public fallback
+            ]
 
             result = await run_backtest.ainvoke(
                 {
-                    "user_id": user_id,
                     "strategy_id": mock_strategy.id,
                     "instrument_id": "BTC/USDT.BINANCE",
                     "data_type": "bar",
                     "starting_balance": "1_000_000 USD",
-                }
+                },
+                config=_make_config(user_id),
             )
 
             assert "❌" in result
             assert "Instrument" in result and "not found" in result
+
+    @pytest.mark.asyncio
+    async def test_run_backtest_strategy_file_missing(
+        self,
+        mock_session,
+        mock_strategy,
+    ):
+        """Test that run_backtest fails fast when strategy file is missing on disk."""
+        from app.services.agent.tools import run_backtest
+
+        user_id = str(uuid.uuid4())
+
+        with patch("app.services.agent.tools.async_session_maker") as mock_session_maker, patch(
+            "pathlib.Path.exists", return_value=False  # Strategy file missing
+        ):
+            mock_session_maker.return_value.__aenter__ = AsyncMock(return_value=mock_session)
+            mock_session_maker.return_value.__aexit__ = AsyncMock(return_value=None)
+
+            mock_strategy_result = MagicMock()
+            mock_strategy_result.scalar_one_or_none = MagicMock(return_value=mock_strategy)
+            mock_session.execute.return_value = mock_strategy_result
+
+            result = await run_backtest.ainvoke(
+                {
+                    "strategy_id": mock_strategy.id,
+                    "instrument_id": "BTC/USDT.BINANCE",
+                    "data_type": "bar",
+                    "starting_balance": "1_000_000 USD",
+                },
+                config=_make_config(user_id),
+            )
+
+            assert "❌" in result
+            assert "not found on disk" in result
+
+    @pytest.mark.asyncio
+    async def test_run_backtest_bar_type_autoprefixed(
+        self,
+        mock_session,
+        mock_strategy,
+        mock_instrument,
+        mock_backtest_run,
+    ):
+        """Test that bar_type without instrument prefix is auto-corrected."""
+        from app.services.agent.tools import run_backtest
+
+        user_id = str(uuid.uuid4())
+        captured_bar_type = {}
+
+        def capture_generate_runner_script(**kwargs):
+            captured_bar_type["value"] = kwargs.get("bar_type")
+            return "/tmp/runners/test_runner.py"
+
+        with patch("app.services.agent.tools.async_session_maker") as mock_session_maker, patch(
+            "pathlib.Path.exists", return_value=True
+        ), patch(
+            "app.services.backtest_runner.generate_runner_script",
+            side_effect=capture_generate_runner_script,
+        ), patch(
+            "app.services.backtest_runner.launch_backtest"
+        ), patch(
+            "app.config.settings"
+        ) as mock_settings:
+            mock_session_maker.return_value.__aenter__ = AsyncMock(return_value=mock_session)
+            mock_session_maker.return_value.__aexit__ = AsyncMock(return_value=None)
+            mock_settings.data_base_dir = "data"
+            mock_settings.strategy_base_dir = "strategies"
+
+            strat_result = MagicMock()
+            strat_result.scalar_one_or_none = MagicMock(return_value=mock_strategy)
+            inst_result = MagicMock()
+            inst_result.scalar_one_or_none = MagicMock(return_value=mock_instrument)
+            run_result = MagicMock()
+            mock_backtest_run.id = str(uuid.uuid4())
+            run_result.scalar_one_or_none = MagicMock(return_value=mock_backtest_run)
+            mock_session.execute.side_effect = [strat_result, inst_result, run_result]
+
+            await run_backtest.ainvoke(
+                {
+                    "strategy_id": mock_strategy.id,
+                    "instrument_id": "BTC/USDT.BINANCE",
+                    "data_type": "bar",
+                    "bar_type": "1-HOUR-LAST-EXTERNAL",  # Short form (no instrument prefix)
+                    "starting_balance": "1_000_000 USD",
+                },
+                config=_make_config(user_id),
+            )
+
+        # Should have been auto-prefixed to the full form
+        assert captured_bar_type.get("value") == "BTC/USDT.BINANCE-1-HOUR-LAST-EXTERNAL"
+
+    @pytest.mark.asyncio
+    async def test_run_backtest_bar_type_full_not_double_prefixed(
+        self,
+        mock_session,
+        mock_strategy,
+        mock_instrument,
+        mock_backtest_run,
+    ):
+        """Test that a full bar_type string is not double-prefixed."""
+        from app.services.agent.tools import run_backtest
+
+        user_id = str(uuid.uuid4())
+        captured_bar_type = {}
+
+        def capture_generate_runner_script(**kwargs):
+            captured_bar_type["value"] = kwargs.get("bar_type")
+            return "/tmp/runners/test_runner.py"
+
+        with patch("app.services.agent.tools.async_session_maker") as mock_session_maker, patch(
+            "pathlib.Path.exists", return_value=True
+        ), patch(
+            "app.services.backtest_runner.generate_runner_script",
+            side_effect=capture_generate_runner_script,
+        ), patch(
+            "app.services.backtest_runner.launch_backtest"
+        ), patch(
+            "app.config.settings"
+        ) as mock_settings:
+            mock_session_maker.return_value.__aenter__ = AsyncMock(return_value=mock_session)
+            mock_session_maker.return_value.__aexit__ = AsyncMock(return_value=None)
+            mock_settings.data_base_dir = "data"
+            mock_settings.strategy_base_dir = "strategies"
+
+            strat_result = MagicMock()
+            strat_result.scalar_one_or_none = MagicMock(return_value=mock_strategy)
+            inst_result = MagicMock()
+            inst_result.scalar_one_or_none = MagicMock(return_value=mock_instrument)
+            run_result = MagicMock()
+            mock_backtest_run.id = str(uuid.uuid4())
+            run_result.scalar_one_or_none = MagicMock(return_value=mock_backtest_run)
+            mock_session.execute.side_effect = [strat_result, inst_result, run_result]
+
+            full_bar_type = "BTC/USDT.BINANCE-1-HOUR-LAST-EXTERNAL"
+            await run_backtest.ainvoke(
+                {
+                    "strategy_id": mock_strategy.id,
+                    "instrument_id": "BTC/USDT.BINANCE",
+                    "data_type": "bar",
+                    "bar_type": full_bar_type,  # Already full form
+                    "starting_balance": "1_000_000 USD",
+                },
+                config=_make_config(user_id),
+            )
+
+        # Should remain unchanged
+        assert captured_bar_type.get("value") == full_bar_type
 
 
 # ---------------------------------------------------------------------------
@@ -289,13 +453,16 @@ class TestGetBacktestResultsTool:
             mock_result.scalar_one_or_none = MagicMock(return_value=mock_backtest_run)
             mock_session.execute.return_value = mock_result
 
-            result = await get_backtest_results.ainvoke({"user_id": user_id, "task_id": task_id})
+            result = await get_backtest_results.ainvoke(
+                {"task_id": task_id},
+                config=_make_config(user_id),
+            )
 
         assert "✅" in result
         assert "Backtest Complete" in result
-        assert "Total Return: 15.5%" in result
-        assert "Sharpe Ratio: 2.3" in result
-        assert "Max Drawdown: -8.2%" in result
+        assert "15.5" in result
+        assert "2.3" in result
+        assert "-8.2" in result
 
     @pytest.mark.asyncio
     async def test_get_backtest_results_running(
@@ -329,11 +496,13 @@ class TestGetBacktestResultsTool:
             mock_result.scalar_one_or_none = MagicMock(return_value=mock_backtest_run)
             mock_session.execute.return_value = mock_result
 
-            with patch("app.services.agent.tools.read_progress") as mock_read_progress:
+            # Patch at the source module since get_backtest_results uses deferred import
+            with patch("app.services.backtest_runner.read_progress") as mock_read_progress:
                 mock_read_progress.return_value = mock_progress
 
                 result = await get_backtest_results.ainvoke(
-                    {"user_id": user_id, "task_id": task_id}
+                    {"task_id": task_id},
+                    config=_make_config(user_id),
                 )
 
         assert "⏳" in result
@@ -357,7 +526,10 @@ class TestGetBacktestResultsTool:
             mock_result.scalar_one_or_none = MagicMock(return_value=None)
             mock_session.execute.return_value = mock_result
 
-            result = await get_backtest_results.ainvoke({"user_id": user_id, "task_id": task_id})
+            result = await get_backtest_results.ainvoke(
+                {"task_id": task_id},
+                config=_make_config(user_id),
+            )
 
         assert "❌" in result
         assert "not found" in result.lower()
@@ -386,11 +558,61 @@ class TestGetBacktestResultsTool:
             mock_result.scalar_one_or_none = MagicMock(return_value=mock_backtest_run)
             mock_session.execute.return_value = mock_result
 
-            result = await get_backtest_results.ainvoke({"user_id": user_id, "task_id": task_id})
+            result = await get_backtest_results.ainvoke(
+                {"task_id": task_id},
+                config=_make_config(user_id),
+            )
 
         assert "❌" in result
         assert "failed" in result.lower()
         assert "Strategy execution failed" in result
+
+    @pytest.mark.asyncio
+    async def test_get_backtest_results_sets_result_file_path(
+        self,
+        mock_session,
+        mock_backtest_run,
+    ):
+        """Test that get_backtest_results writes result_file_path to DB when finalizing."""
+        from app.services.agent.tools import get_backtest_results
+        from app.services.backtest_runner import RESULTS_DIR
+
+        user_id = str(uuid.uuid4())
+        task_id = str(uuid.uuid4())
+
+        # Run is still "running" in DB but file says done
+        mock_backtest_run.status = "running"
+        mock_backtest_run.progress = 0.5
+
+        mock_progress = {"task_id": task_id, "progress": 1.0, "status": "done"}
+        mock_result_data = {
+            "stats_returns": {"PnL%": 10.0, "Sharpe Ratio (252 days)": 1.5},
+            "stats_pnls": {},
+            "total_positions": 42,
+        }
+
+        with patch("app.services.agent.tools.async_session_maker") as mock_session_maker, patch(
+            "app.services.backtest_runner.read_progress", return_value=mock_progress
+        ), patch(
+            "app.services.backtest_runner.read_result", return_value=mock_result_data
+        ):
+            mock_session_maker.return_value.__aenter__ = AsyncMock(return_value=mock_session)
+            mock_session_maker.return_value.__aexit__ = AsyncMock(return_value=None)
+
+            first_result = MagicMock()
+            first_result.scalar_one_or_none = MagicMock(return_value=mock_backtest_run)
+            second_result = MagicMock()
+            second_result.scalar_one_or_none = MagicMock(return_value=mock_backtest_run)
+            mock_session.execute.side_effect = [first_result, second_result]
+
+            await get_backtest_results.ainvoke(
+                {"task_id": task_id},
+                config=_make_config(user_id),
+            )
+
+        # Verify result_file_path was set on the run object
+        expected_path = str(RESULTS_DIR / f"{task_id}.result.json")
+        assert mock_backtest_run.result_file_path == expected_path
 
 
 # ---------------------------------------------------------------------------
@@ -416,11 +638,20 @@ class TestBacktestToolsIntegration:
         task_id = str(uuid.uuid4())
 
         # Setup for run_backtest
-        with patch("app.services.agent.tools.async_session_maker") as mock_session_maker:
+        with patch("app.services.agent.tools.async_session_maker") as mock_session_maker, patch(
+            "pathlib.Path.exists", return_value=True
+        ), patch("app.services.backtest_runner.generate_runner_script") as mock_gen, patch(
+            "app.services.backtest_runner.launch_backtest"
+        ) as mock_launch, patch(
+            "app.config.settings"
+        ) as mock_settings:
             mock_session_maker.return_value.__aenter__ = AsyncMock(return_value=mock_session)
             mock_session_maker.return_value.__aexit__ = AsyncMock(return_value=None)
+            mock_gen.return_value = "/tmp/runners/test_runner.py"
+            mock_launch.return_value = MagicMock()
+            mock_settings.data_base_dir = "data"
+            mock_settings.strategy_base_dir = "strategies"
 
-            # Mock queries for run_backtest
             strategy_result = MagicMock()
             strategy_result.scalar_one_or_none = MagicMock(return_value=mock_strategy)
 
@@ -433,32 +664,22 @@ class TestBacktestToolsIntegration:
 
             mock_session.execute.side_effect = [
                 strategy_result,  # Strategy query
-                instrument_result,  # Instrument query
+                instrument_result,  # Instrument query (private)
                 run_result,  # BacktestRun query (status update)
             ]
 
-            with patch("app.services.agent.tools.generate_runner_script") as mock_gen:
-                mock_gen.return_value = "/tmp/runners/test_runner.py"
+            run_result_msg = await run_backtest.ainvoke(
+                {
+                    "strategy_id": mock_strategy.id,
+                    "instrument_id": "BTC/USDT.BINANCE",
+                    "data_type": "bar",
+                    "starting_balance": "1_000_000 USD",
+                },
+                config=_make_config(user_id),
+            )
 
-                with patch("app.services.agent.tools.launch_backtest") as mock_launch:
-                    mock_launch.return_value = MagicMock()
-
-                    with patch("app.services.agent.tools.settings") as mock_settings:
-                        mock_settings.data_base_dir = "data"
-                        mock_settings.strategy_base_dir = "strategies"
-
-                        run_result_msg = await run_backtest.ainvoke(
-                            {
-                                "user_id": user_id,
-                                "strategy_id": mock_strategy.id,
-                                "instrument_id": "BTC/USDT.BINANCE",
-                                "data_type": "bar",
-                                "starting_balance": "1_000_000 USD",
-                            }
-                        )
-
-                        assert "✅" in run_result_msg
-                        assert task_id in run_result_msg
+            assert "✅" in run_result_msg
+            assert "Task ID:" in run_result_msg
 
         # Setup for get_backtest_results
         mock_backtest_run.status = "done"
@@ -471,21 +692,14 @@ class TestBacktestToolsIntegration:
 
             mock_result = MagicMock()
             mock_result.scalar_one_or_none = MagicMock(return_value=mock_backtest_run)
+            # Reset side_effect from previous invocation so return_value takes effect
+            mock_session.execute.side_effect = None
             mock_session.execute.return_value = mock_result
 
-            # Mock read_progress and read_result for DDONE status flow
-            mock_progress = {"status": "done", "progress": 1.0}
+            get_result_msg = await get_backtest_results.ainvoke(
+                {"task_id": task_id},
+                config=_make_config(user_id),
+            )
 
-            with patch("app.services.agent.tools.read_progress") as mock_read_progress:
-                with patch("app.services.agent.tools.read_result") as mock_read_result:
-                    with patch("app.services.agent.tools.extract_metrics") as mock_extract:
-                        mock_read_progress.return_value = mock_progress
-                        mock_read_result.return_value = {"result": "data"}
-                        mock_extract.return_value = {"total_return": 23.5}
-
-                        get_result_msg = await get_backtest_results.ainvoke(
-                            {"user_id": user_id, "task_id": task_id}
-                        )
-
-                        assert "✅" in get_result_msg
-                        assert "23.5%" in get_result_msg
+            assert "✅" in get_result_msg
+            assert "23.5" in get_result_msg

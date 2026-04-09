@@ -22,6 +22,23 @@ ALLOWED_MODULES = frozenset(
     }
 )
 
+# Valid submodules under nautilus_trader.indicators.
+# Prevents LLM-generated code from using non-existent paths like
+# `nautilus_trader.indicators.average.ema` (should be `indicators.averages`).
+ALLOWED_INDICATORS_SUBMODULES = frozenset(
+    {
+        "averages",
+        "momentum",
+        "volatility",
+        "trend",
+        "volume",
+        "spread_analyzer",
+        "base",
+        "fuzzy_candlesticks",
+        "fuzzy_enums",
+    }
+)
+
 REQUIRED_BASE_CLASSES = {"Strategy"}
 
 
@@ -52,10 +69,23 @@ class StrategySecurityVisitor(ast.NodeVisitor):
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         if node.module:
-            root_module = node.module.split(".")[0]
+            parts = node.module.split(".")
+            root_module = parts[0]
             if root_module not in ALLOWED_MODULES:
                 self.errors.append(
                     f"Forbidden import: 'from {node.module}' (only {', '.join(sorted(ALLOWED_MODULES))} allowed)"
+                )
+            elif (
+                len(parts) >= 3
+                and parts[0] == "nautilus_trader"
+                and parts[1] == "indicators"
+                and parts[2] not in ALLOWED_INDICATORS_SUBMODULES
+            ):
+                allowed = ", ".join(sorted(ALLOWED_INDICATORS_SUBMODULES))
+                self.errors.append(
+                    f"Invalid indicators submodule: 'nautilus_trader.indicators.{parts[2]}' "
+                    f"(allowed: {allowed}). "
+                    f"Did you mean 'nautilus_trader.indicators.averages'?"
                 )
         self.generic_visit(node)
 
@@ -89,7 +119,8 @@ class StrategySecurityVisitor(ast.NodeVisitor):
 
 
 def validate_strategy(code: str) -> ValidationResult:
-    """Validate strategy code using AST whitelist analysis.
+    """
+    Validate strategy code using AST whitelist analysis.
 
     Args:
         code: Python source code to validate

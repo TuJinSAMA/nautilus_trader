@@ -4,14 +4,15 @@
 
 """Agent state schema for LangGraph."""
 
-from typing import Annotated
 from operator import add
+from typing import Annotated
 
 from pydantic import BaseModel
 
 
 class AgentState(BaseModel):
-    """State schema for the trading agent.
+    """
+    State schema for the trading agent.
 
     This schema defines the structure of the agent's state that persists
     across the conversation and tool calls.

@@ -6,21 +6,29 @@
 
 import uuid
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter
+from fastapi import Depends
+from fastapi import File
+from fastapi import HTTPException
+from fastapi import UploadFile
+from fastapi import status
 from pydantic import BaseModel
+from sqlalchemy import or_
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import get_current_user
+from app.config import settings
 from app.database import async_session_maker
-from app.models import Instrument, User
+from app.models import Instrument
+from app.models import User
+
 
 router = APIRouter()
 
-# Directory for uploaded files
-UPLOADS_DIR = Path("data/uploads")
+# Directory for uploaded files (from config)
+UPLOADS_DIR = Path(settings.uploads_dir)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -53,7 +61,7 @@ class FieldMapping(BaseModel):
 @router.post("/", response_model=UploadResponse, status_code=status.HTTP_201_CREATED)
 async def upload_file(
     file: UploadFile = File(...),
-    instrument_id: Optional[str] = None,
+    instrument_id: str | None = None,
     current_user: User = Depends(get_current_user),
 ) -> dict:
     """
@@ -121,7 +129,7 @@ async def upload_file(
                 file_path.unlink()
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Failed to parse file: {str(e)}",
+                detail=f"Failed to parse file: {e!s}",
             )
 
         # Extract column information
@@ -137,13 +145,16 @@ async def upload_file(
                 )
             )
 
-        # If instrument_id is provided, validate it exists
+        # If instrument_id is provided, validate it exists (public or user's)
         if instrument_id:
             async with async_session_maker() as session:
                 result = await session.execute(
                     select(Instrument).where(
                         Instrument.id == instrument_id,
-                        Instrument.user_id == current_user.id,
+                        or_(
+                            Instrument.user_id == current_user.id,
+                            Instrument.is_public.is_(True),
+                        ),
                     )
                 )
                 instrument = result.scalar_one_or_none()
@@ -170,7 +181,7 @@ async def upload_file(
             file_path.unlink()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to upload file: {str(e)}",
+            detail=f"Failed to upload file: {e!s}",
         )
 
 
@@ -234,5 +245,5 @@ async def get_upload_info(upload_id: str, current_user: User = Depends(get_curre
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to read file: {str(e)}",
+            detail=f"Failed to read file: {e!s}",
         )

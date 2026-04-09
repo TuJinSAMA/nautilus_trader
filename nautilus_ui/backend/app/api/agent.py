@@ -4,95 +4,34 @@
 
 """WebSocket chat endpoint for AI agent interaction."""
 
+import asyncio
 import json
 from datetime import datetime
-from typing import Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends, Query
-from pydantic import BaseModel
+from fastapi import APIRouter
+from fastapi import Query
+from fastapi import WebSocket
+from fastapi import WebSocketDisconnect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.security import decode_access_token
 from app.core.websocket import manager
 from app.database import async_session_maker
-from app.models import ChatMessage, User
+from app.models import ChatMessage
+from app.models import ChatSession
+from app.models import User
 from app.services.agent.graph import run_agent
+from app.services.agent.title_generator import generate_session_title
 
 
 router = APIRouter()
 
 
-class ChatMessageResponse(BaseModel):
-    """Schema for chat message response."""
-
-    id: str
-    role: str
-    content: str
-    tool_calls: Optional[dict]
-    created_at: datetime
-
-    class Config:
-        from_attributes = True
-
-
-class ChatHistoryResponse(BaseModel):
-    """Schema for chat history response."""
-
-    messages: list[ChatMessageResponse]
-    total: int
-
-
-@router.get("/history", response_model=ChatHistoryResponse)
-async def get_chat_history(
-    limit: int = 50,
-    offset: int = 0,
-    token: str = Query(...),
-) -> dict:
-    """Get chat history for the current user.
-
-    Args:
-        limit: Number of messages to return (max 100)
-        offset: Offset for pagination
-        token: JWT authentication token
-
-    Returns:
-        List of chat messages ordered by creation time
+async def get_user_from_token(token: str) -> User | None:
     """
-    user = await get_user_from_token(token)
-    if not user:
-        from fastapi import HTTPException, status as http_status
-
-        raise HTTPException(
-            status_code=http_status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid authentication token",
-        )
-
-    limit = min(limit, 100)
-
-    async with async_session_maker() as session:
-        count_result = await session.execute(
-            select(ChatMessage).where(ChatMessage.user_id == user.id)
-        )
-        total = len(count_result.scalars().all())
-
-        result = await session.execute(
-            select(ChatMessage)
-            .where(ChatMessage.user_id == user.id)
-            .order_by(ChatMessage.created_at.asc())
-            .limit(limit)
-            .offset(offset)
-        )
-        messages = result.scalars().all()
-
-        return {
-            "messages": messages,
-            "total": total,
-        }
-
-
-async def get_user_from_token(token: str) -> Optional[User]:
-    """Get user from JWT token.
+    Get user from JWT token.
 
     Args:
         token: JWT token
@@ -100,8 +39,6 @@ async def get_user_from_token(token: str) -> Optional[User]:
     Returns:
         User if valid, None otherwise
     """
-    from app.core.security import decode_access_token
-
     try:
         payload = decode_access_token(token)
         if not payload:
@@ -120,12 +57,120 @@ async def get_user_from_token(token: str) -> Optional[User]:
         return None
 
 
-@router.websocket("/chat")
+async def get_or_create_session(
+    session: AsyncSession, user_id: str, session_id: str | None
+) -> ChatSession:
+    """
+    Get existing session or create a new one.
+
+    Args:
+        session: Database session
+        user_id: User ID
+        session_id: Optional session ID (None to create new)
+
+    Returns:
+        ChatSession instance
+    """
+    if session_id:
+        result = await session.execute(
+            select(ChatSession).where(
+                ChatSession.id == session_id,
+                ChatSession.user_id == user_id,
+                ChatSession.is_deleted == False,
+            )
+        )
+        existing = result.scalar_one_or_none()
+        if existing:
+            return existing
+
+    new_session = ChatSession(
+        id=str(uuid4()),
+        user_id=user_id,
+        title="New Chat",
+        is_deleted=False,
+        created_at=datetime.utcnow(),
+        updated_at=datetime.utcnow(),
+    )
+    session.add(new_session)
+    await session.flush()
+    return new_session
+
+
+async def get_session_history(session: AsyncSession, session_id: str) -> list[ChatMessage]:
+    """
+    Get all messages for a session.
+
+    Args:
+        session: Database session
+        session_id: Session ID
+
+    Returns:
+        List of ChatMessage objects
+    """
+    result = await session.execute(
+        select(ChatMessage)
+        .where(ChatMessage.session_id == session_id)
+        .order_by(ChatMessage.created_at.asc())
+    )
+    return list(result.scalars().all())
+
+
+async def save_chat_message(
+    session: AsyncSession,
+    session_id: str,
+    user_id: str,
+    role: str,
+    content: str,
+    tool_calls: dict | None = None,
+) -> ChatMessage:
+    """
+    Save a chat message to the database.
+
+    Args:
+        session: Database session
+        session_id: Session ID
+        user_id: User ID
+        role: Message role (user, assistant, tool)
+        content: Message content
+        tool_calls: Optional tool call information
+
+    Returns:
+        Saved ChatMessage instance
+    """
+    message = ChatMessage(
+        id=str(uuid4()),
+        session_id=session_id,
+        role=role,
+        content=content,
+        tool_calls=tool_calls,
+        created_at=datetime.utcnow(),
+    )
+    session.add(message)
+    return message
+
+
+async def update_session_timestamp(session: AsyncSession, session_id: str) -> None:
+    """
+    Update session's updated_at timestamp.
+
+    Args:
+        session: Database session
+        session_id: Session ID
+    """
+    result = await session.execute(select(ChatSession).where(ChatSession.id == session_id))
+    chat_session = result.scalar_one_or_none()
+    if chat_session:
+        chat_session.updated_at = datetime.utcnow()
+
+
+@router.websocket("/chat/{session_id}")
 async def chat_endpoint(
     websocket: WebSocket,
+    session_id: str,
     token: str = Query(...),
 ):
-    """WebSocket endpoint for chat with AI agent.
+    """
+    WebSocket endpoint for chat with AI agent.
 
     This endpoint provides a streaming chat interface for the trading agent.
     Messages are streamed in both directions (user -> agent, agent -> user).
@@ -135,10 +180,12 @@ async def chat_endpoint(
         Server -> Client: {"type": "chunk", "content": "partial response"}
         Server -> Client: {"type": "tool_call", "tool": "name", "args": {...}}
         Server -> Client: {"type": "tool_result", "tool": "name", "result": "..."}
-        Server -> Client: {"type": "complete", "content": "full response"}
+        Server -> Client: {"type": "complete", "content": "full response", "session_id": "..."}
+        Server -> Client: {"type": "error", "content": "error message"}
 
     Args:
         websocket: WebSocket connection
+        session_id: Session ID (or "new" to create a new session)
         token: JWT authentication token
     """
     user = await get_user_from_token(token)
@@ -147,6 +194,8 @@ async def chat_endpoint(
         return
 
     await manager.connect(websocket, user.id)
+
+    current_session_id = None
 
     try:
         while True:
@@ -188,89 +237,122 @@ async def chat_endpoint(
                 )
                 continue
 
-            await save_chat_message(user.id, "user", user_message)
-
-            try:
-                result = await run_agent(user_id=user.id, message=user_message)
-
-                assistant_message = result.get("messages", [])[-1]
-
-                if hasattr(assistant_message, "content"):
-                    response_content = assistant_message.content
-                else:
-                    response_content = str(assistant_message)
-
-                intermediate_messages = result.get("messages", [])[:-1]
-                for msg in intermediate_messages:
-                    if hasattr(msg, "tool_calls") and msg.tool_calls:
-                        for tool_call in msg.tool_calls:
-                            await websocket.send_text(
-                                json.dumps(
-                                    {
-                                        "type": "tool_call",
-                                        "tool": tool_call.get("name"),
-                                        "args": tool_call.get("args"),
-                                    }
-                                )
-                            )
-
-                await websocket.send_text(
-                    json.dumps(
-                        {
-                            "type": "chunk",
-                            "content": response_content,
-                        }
-                    )
+            async with async_session_maker() as db_session:
+                effective_session_id = (
+                    None if session_id == "new" else (current_session_id or session_id)
                 )
 
-                await websocket.send_text(
-                    json.dumps(
-                        {
-                            "type": "complete",
-                            "content": response_content,
-                        }
+                chat_session = await get_or_create_session(
+                    db_session, user.id, effective_session_id
+                )
+                current_session_id = chat_session.id
+
+                if effective_session_id is None:
+                    current_session_id = chat_session.id
+                    await websocket.send_text(
+                        json.dumps(
+                            {
+                                "type": "session_created",
+                                "session_id": current_session_id,
+                            }
+                        )
                     )
+
+                history = await get_session_history(db_session, chat_session.id)
+
+                await save_chat_message(
+                    db_session,
+                    chat_session.id,
+                    user.id,
+                    "user",
+                    user_message,
                 )
 
-                await save_chat_message(user.id, "assistant", response_content)
-
-            except Exception as e:
-                error_message = f"Agent error: {str(e)}"
-                await websocket.send_text(
-                    json.dumps(
-                        {
-                            "type": "error",
-                            "content": error_message,
-                        }
+                if len(history) == 0:
+                    asyncio.create_task(
+                        generate_and_update_title(user.id, chat_session.id, user_message)
                     )
-                )
+
+                try:
+                    full_content = ""
+
+                    async with asyncio.timeout(120):
+                        async for event in run_agent(
+                            user_id=user.id,
+                            session_id=chat_session.id,
+                            message=user_message,
+                            history=history,
+                        ):
+                            await websocket.send_text(json.dumps(event))
+                            if event["type"] == "chunk":
+                                full_content += event["content"]
+
+                    await save_chat_message(
+                        db_session,
+                        chat_session.id,
+                        user.id,
+                        "assistant",
+                        full_content,
+                    )
+
+                    await update_session_timestamp(db_session, chat_session.id)
+                    await db_session.commit()
+
+                    await websocket.send_text(
+                        json.dumps(
+                            {
+                                "type": "complete",
+                                "content": full_content,
+                                "session_id": current_session_id,
+                            }
+                        )
+                    )
+
+                except TimeoutError:
+                    await db_session.rollback()
+                    await websocket.send_text(
+                        json.dumps(
+                            {
+                                "type": "error",
+                                "content": "Agent timed out after 120 seconds. Please try again.",
+                            }
+                        )
+                    )
+                except Exception as e:
+                    await db_session.rollback()
+                    error_message = f"Agent error: {e!s}"
+                    await websocket.send_text(
+                        json.dumps(
+                            {
+                                "type": "error",
+                                "content": error_message,
+                            }
+                        )
+                    )
 
     except WebSocketDisconnect:
         manager.disconnect(websocket, user.id)
     except Exception as e:
         manager.disconnect(websocket, user.id)
-        await websocket.close(code=1011, reason=f"Internal error: {str(e)}")
+        await websocket.close(code=1011, reason=f"Internal error: {e!s}")
 
 
-async def save_chat_message(
-    user_id: str, role: str, content: str, tool_calls: Optional[dict] = None
-) -> None:
-    """Save a chat message to the database.
+async def generate_and_update_title(user_id: str, session_id: str, first_message: str) -> None:
+    """
+    Generate and update session title asynchronously.
 
     Args:
         user_id: User ID
-        role: Message role (user, assistant, tool)
-        content: Message content
-        tool_calls: Optional tool call information
+        session_id: Session ID
+        first_message: First message content
     """
-    async with async_session_maker() as session:
-        message = ChatMessage(
-            id=str(uuid4()),
-            user_id=user_id,
-            role=role,
-            content=content,
-            tool_calls=tool_calls,
-            created_at=datetime.utcnow(),
-        )
-        session.add(message)
-        await session.commit()
+    try:
+        title = await generate_session_title(first_message)
+        async with async_session_maker() as session:
+            result = await session.execute(select(ChatSession).where(ChatSession.id == session_id))
+            chat_session = result.scalar_one_or_none()
+            if chat_session:
+                chat_session.title = title
+                await session.commit()
+    except Exception:
+        pass

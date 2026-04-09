@@ -8,16 +8,23 @@ from datetime import datetime
 from typing import List
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from fastapi import APIRouter
+from fastapi import Depends
+from fastapi import HTTPException
+from fastapi import status
+from pydantic import BaseModel
+from pydantic import Field
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import get_current_user
 from app.database import async_session_maker
-from app.models import Strategy, User
+from app.models import Strategy
+from app.models import User
+from app.services.strategy_parser import StrategyParseError
+from app.services.strategy_parser import extract_class_names
 from app.services.strategy_validator import validate_strategy
-from app.services.strategy_writer import write_strategy_module, delete_strategy_module
+from app.services.strategy_writer import delete_strategy_module
+from app.services.strategy_writer import write_strategy_module
 
 
 router = APIRouter()
@@ -77,7 +84,8 @@ class StrategyValidationResponse(BaseModel):
 async def create_strategy(
     strategy_data: StrategyCreate, current_user: User = Depends(get_current_user)
 ) -> Strategy:
-    """Create a new strategy.
+    """
+    Create a new strategy.
 
     Validates the source code using AST whitelist, writes to file system,
     and saves metadata to database.
@@ -99,45 +107,14 @@ async def create_strategy(
             detail=f"Strategy validation failed: {validation_result.error}",
         )
 
-    import ast
-
     try:
-        tree = ast.parse(strategy_data.source_code)
-
-        class_names = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
-                for base in node.bases:
-                    if isinstance(base, ast.Name) and base.id == "Strategy":
-                        class_names.append(node.name)
-                    elif isinstance(base, ast.Attribute) and base.attr == "Strategy":
-                        class_names.append(node.name)
-
-        if not class_names:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="No Strategy class found in source code",
-            )
-
-        strategy_class_name = class_names[0]
-
-        config_class_names = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef):
-                for base in node.bases:
-                    if isinstance(base, ast.Name) and base.id == "StrategyConfig":
-                        config_class_names.append(node.name)
-                    elif isinstance(base, ast.Attribute) and base.attr == "StrategyConfig":
-                        config_class_names.append(node.name)
-
-        config_class_name = (
-            config_class_names[0] if config_class_names else f"{strategy_class_name}Config"
+        strategy_class_name, config_class_name = extract_class_names(
+            strategy_data.source_code
         )
-
-    except SyntaxError as e:
+    except StrategyParseError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Syntax error in source code: {e}",
+            detail=str(e),
         )
 
     module_name = f"strategy_{uuid4().hex[:12]}"
@@ -154,7 +131,7 @@ async def create_strategy(
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to write strategy module: {str(e)}",
+            detail=f"Failed to write strategy module: {e!s}",
         )
 
     async with async_session_maker() as session:
@@ -179,7 +156,8 @@ async def create_strategy(
 
 @router.get("/", response_model=StrategyListResponse)
 async def list_strategies(current_user: User = Depends(get_current_user)) -> dict:
-    """List all strategies for the current user.
+    """
+    List all strategies for the current user.
 
     Args:
         current_user: Current authenticated user
@@ -205,7 +183,8 @@ async def list_strategies(current_user: User = Depends(get_current_user)) -> dic
 async def get_strategy(
     strategy_id: str, current_user: User = Depends(get_current_user)
 ) -> Strategy:
-    """Get a strategy by ID.
+    """
+    Get a strategy by ID.
 
     Args:
         strategy_id: Strategy ID
@@ -236,7 +215,8 @@ async def get_strategy(
 async def update_strategy(
     strategy_id: str, strategy_data: StrategyCreate, current_user: User = Depends(get_current_user)
 ) -> Strategy:
-    """Update a strategy.
+    """
+    Update a strategy.
 
     Validates new source code and updates both file system and database.
 
@@ -271,44 +251,15 @@ async def update_strategy(
             )
 
         module_name = strategy.module_name
-        import ast
 
         try:
-            tree = ast.parse(strategy_data.source_code)
-            class_names = []
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ClassDef):
-                    for base in node.bases:
-                        if isinstance(base, ast.Name) and base.id == "Strategy":
-                            class_names.append(node.name)
-                        elif isinstance(base, ast.Attribute) and base.attr == "Strategy":
-                            class_names.append(node.name)
-
-            if not class_names:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="No Strategy class found in source code",
-                )
-
-            strategy_class_name = class_names[0]
-
-            config_class_names = []
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ClassDef):
-                    for base in node.bases:
-                        if isinstance(base, ast.Name) and base.id == "StrategyConfig":
-                            config_class_names.append(node.name)
-                        elif isinstance(base, ast.Attribute) and base.attr == "StrategyConfig":
-                            config_class_names.append(node.name)
-
-            config_class_name = (
-                config_class_names[0] if config_class_names else strategy.config_class_name
+            strategy_class_name, config_class_name = extract_class_names(
+                strategy_data.source_code
             )
-
-        except SyntaxError as e:
+        except StrategyParseError as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Syntax error in source code: {e}",
+                detail=str(e),
             )
 
         try:
@@ -323,7 +274,7 @@ async def update_strategy(
         except Exception as e:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to write strategy module: {str(e)}",
+                detail=f"Failed to write strategy module: {e!s}",
             )
 
         strategy.name = strategy_data.name
@@ -343,7 +294,8 @@ async def update_strategy(
 
 @router.delete("/{strategy_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_strategy(strategy_id: str, current_user: User = Depends(get_current_user)) -> None:
-    """Delete a strategy.
+    """
+    Delete a strategy.
 
     Removes from database and file system.
 
@@ -379,7 +331,8 @@ async def delete_strategy(strategy_id: str, current_user: User = Depends(get_cur
 async def validate_strategy_endpoint(
     validation_request: StrategyValidationRequest, current_user: User = Depends(get_current_user)
 ) -> dict:
-    """Validate strategy source code without saving.
+    """
+    Validate strategy source code without saving.
 
     Args:
         validation_request: Strategy validation request
